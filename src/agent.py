@@ -803,6 +803,84 @@ class FireCodeCheckerAgent:
             "react_trace": "\n".join(trace_lines),
         }
 
+    def _generate_llm_rag_answer(
+        self,
+        user_name: Optional[str],
+        question: str,
+        rag_hits: List[Dict[str, str]],
+        saved_ctx: Dict[str, Any],
+        chat_history: List[Dict[str, Any]],
+    ) -> Optional[str]:
+        """
+        Генерує живу експертну відповідь на будь-яке питання користувача через LLM
+        (Gemini 3.5 Flash Lite або OpenRouter gpt-4o-mini) на основі знайдених у RAG фрагментів ДБН/ДСТУ.
+        """
+        if os.getenv("DISABLE_LIVE_LLM") == "1" or not self._has_live_llm_keys():
+            return None
+
+        rag_context_block = "\n\n".join(
+            f"[{idx}] {h['dbn_code']}: {h['rule_text']} (Джерело: {h['source_url']})"
+            for idx, h in enumerate(rag_hits[:6], start=1)
+        )
+        history_block = "\n".join(
+            f"{m['role']}: {m['content'][:250]}" for m in chat_history[-4:]
+        )
+        system_instruction = (
+            "Ви — інженерний AI-агент FireCodeCheckerAgent, експерт із протипожежних норм України "
+            "(ДБН В.1.1-7:2016, ДБН В.2.5-56:2014, ДБН В.2.2-9:2018, ДБН В.2.2-15:2019, ДБН Б.2.2-12:2019, "
+            "ДСТУ CEN/TS 54-14:2021, ДСТУ EN 54-4:2003).\n"
+            f"Ім'я користувача: {user_name or 'Користувач'}.\n"
+            f"Поточний об'єкт користувача в пам'яті: {json.dumps(saved_ctx, ensure_ascii=False)}.\n"
+            "Дайте чітку, точну та дружню відповідь українською мовою на питання користувача, спираючись на знайдені у RAG фрагменти ДБН/ДСТУ. "
+            "Обов'язково вкажіть точні коди пунктів ДБН/ДСТУ, числові значення та посилання у форматі [Код ДБН](source_url)."
+        )
+        user_prompt = (
+            f"Історія діалогу:\n{history_block}\n\n"
+            f"Знайдені фрагменти з бази знань RAG (PDF ДБН/ДСТУ):\n{rag_context_block}\n\n"
+            f"Питання користувача: {question}"
+        )
+
+        # 1. Спроба через Gemini API (gemini-3.5-flash-lite)
+        if self.gemini_key and self.gemini_key != "YOUR_GEMINI_KEY":
+            try:
+                from google import genai
+                client = genai.Client(api_key=self.gemini_key)
+                resp = client.models.generate_content(
+                    model=MODEL_EXTRACTOR,
+                    contents=f"{system_instruction}\n\n{user_prompt}",
+                )
+                if resp.text:
+                    return resp.text.strip()
+            except Exception:
+                pass
+
+        # 2. Fallback через OpenRouter (openai/gpt-4o-mini)
+        if self.openrouter_key and self.openrouter_key != "YOUR_OPENROUTER_KEY":
+            try:
+                import requests
+                r = requests.post(
+                    "https://openrouter.ai/api/v1/chat/completions",
+                    headers={"Authorization": f"Bearer {self.openrouter_key}"},
+                    json={
+                        "model": MODEL_PRIMARY,
+                        "messages": [
+                            {"role": "system", "content": system_instruction},
+                            {"role": "user", "content": user_prompt},
+                        ],
+                        "max_tokens": 700,
+                    },
+                    timeout=15,
+                )
+                if r.ok:
+                    data = r.json()
+                    content = data.get("choices", [{}])[0].get("message", {}).get("content")
+                    if content:
+                        return content.strip()
+            except Exception:
+                pass
+
+        return None
+
     def handle_conversation(
         self,
         chat_id: int,
@@ -858,16 +936,16 @@ class FireCodeCheckerAgent:
             lower_msg.strip().startswith(g) for g in ["привіт", "вітаю", "добрий день", "доброго дня", "хей"]
         )
 
-        # Шукаємо релевантні норми у мультидокументному RAG, якщо є питання по ДБН
+        # Шукаємо релевантні норми у мультидокументному RAG для будь-якого запитання
         rag_hits = search_fire_code_web(message_text)
-        is_dbn_question = any(
+        is_dbn_question = (not is_memory_query and not is_only_greeting_or_intro and len(rag_hits) > 0) or any(
             kw in lower_msg
             for kw in [
                 "дбн", "дсту", "54-14", "54-4", "норм", "вимог", "спс", "аспг",
                 "сигналізац", "пожежогасін", "оповіщен", "димовидален", "сповіщувач",
                 "рпс", "живлен", "акумулятор", "акб", "проїзд", "відстан", "розрив",
                 "житлов", "громадськ", "коридор", "сходов", "дверей", "висота", "ширина",
-                "скількох", "скільки", "який ", "яка ", "які ",
+                "скількох", "скільки", "який ", "яка ", "які ", "?",
             ]
         )
 
@@ -892,23 +970,34 @@ class FireCodeCheckerAgent:
                 print(
                     colorize_react_block(
                         f'Action: search_fire_code_web(query="{message_text}")\n'
-                        f"Observation: {json.dumps(rag_hits[:3], ensure_ascii=False, indent=2)}"
+                        f"Observation: {json.dumps(rag_hits[:4], ensure_ascii=False, indent=2)}"
                     ),
                     flush=True,
                 )
-            lines = [f"📚 **Консультація за базою нормативних документів ДБН{greeting_name}:**\n"]
-            for idx, hit in enumerate(rag_hits[:3], start=1):
-                lines.append(
-                    f"{idx}. **{hit['dbn_code']}**:\n"
-                    f"   _{hit['rule_text']}_\n"
-                    f"   🔗 Джерело: [{hit['dbn_code']}]({hit['source_url']})"
-                )
-            if saved_ctx.get("room_name"):
-                lines.append(
-                    f"\n💡 _Пам'ятаю, що ми працюємо над об'єктом «{saved_ctx['room_name']}» "
-                    f"(площа {saved_ctx.get('area_sqm')} м²). Можете надіслати нові параметри для його перерахунку!_"
-                )
-            reply_text = "\n".join(lines)
+            chat_hist = get_chat_history(chat_id, limit=6, db_path=self.db_path)
+            llm_answer = self._generate_llm_rag_answer(
+                user_name=user_name,
+                question=message_text,
+                rag_hits=rag_hits,
+                saved_ctx=saved_ctx,
+                chat_history=chat_hist,
+            )
+            if llm_answer:
+                reply_text = llm_answer
+            else:
+                lines = [f"📚 **Консультація за базою нормативних документів ДБН/ДСТУ{greeting_name}:**\n"]
+                for idx, hit in enumerate(rag_hits[:3], start=1):
+                    lines.append(
+                        f"{idx}. **{hit['dbn_code']}**:\n"
+                        f"   _{hit['rule_text']}_\n"
+                        f"   🔗 Джерело: [{hit['dbn_code']}]({hit['source_url']})"
+                    )
+                if saved_ctx.get("room_name"):
+                    lines.append(
+                        f"\n💡 _Пам'ятаю, що ми працюємо над об'єктом «{saved_ctx['room_name']}» "
+                        f"(площа {saved_ctx.get('area_sqm')} м²). Можете надіслати нові параметри для його перерахунку!_"
+                    )
+                reply_text = "\n".join(lines)
         elif is_memory_query or is_only_greeting_or_intro:
             ctx_summary = "поки що не задано жодного приміщення для перевірки."
             if saved_ctx.get("room_name"):

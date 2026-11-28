@@ -31,7 +31,10 @@ class TestFireCodeCheckerAgent(unittest.TestCase):
         self.test_db_path = os.path.join(self.temp_dir.name, "test_agent_memory.db")
         init_db(self.test_db_path)
         self.agent = FireCodeCheckerAgent(db_path=self.test_db_path)
-        self.env_patcher = patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": "YOUR_BOT_TOKEN"})
+        self.env_patcher = patch.dict(
+            os.environ,
+            {"TELEGRAM_BOT_TOKEN": "YOUR_BOT_TOKEN", "DISABLE_LIVE_LLM": "1"},
+        )
         self.env_patcher.start()
 
     def tearDown(self) -> None:
