@@ -313,11 +313,11 @@ class FireCodeCheckerAgent:
         # 1. Перевірка граничної відстані евакуації (ДБН В.1.1-7:2016)
         if room.evac_distance_m is not None:
             max_dist_map = {
-                "А": (15.0, "7.2.4", "ДБН В.1.1-7:2016 п. 7.2.4", "https://e-construction.gov.ua/dbn/v.1.1-7-2016#p7.2.4"),
-                "Б": (15.0, "7.2.4", "ДБН В.1.1-7:2016 п. 7.2.4", "https://e-construction.gov.ua/dbn/v.1.1-7-2016#p7.2.4"),
-                "В": (25.0, "7.2.5", "ДБН В.1.1-7:2016 п. 7.2.5", "https://e-construction.gov.ua/dbn/v.1.1-7-2016#p7.2.5"),
-                "Г": (50.0, "7.2.6", "ДБН В.1.1-7:2016 п. 7.2.6", "https://dbn.co.ua/load/normativy/dbn/dbn_v_1_1_7_2016/1-1-0-1724#p7.2.6"),
-                "Д": (50.0, "7.2.6", "ДБН В.1.1-7:2016 п. 7.2.6", "https://dbn.co.ua/load/normativy/dbn/dbn_v_1_1_7_2016/1-1-0-1724#p7.2.6"),
+                "А": (15.0, "7.2.4", "ДБН В.1.1-7:2016 п. 7.2.4", "https://e-construction.gov.ua/laws_detail/3080743763845318619"),
+                "Б": (15.0, "7.2.4", "ДБН В.1.1-7:2016 п. 7.2.4", "https://e-construction.gov.ua/laws_detail/3080743763845318619"),
+                "В": (25.0, "7.2.5", "ДБН В.1.1-7:2016 п. 7.2.5", "https://e-construction.gov.ua/laws_detail/3080743763845318619"),
+                "Г": (50.0, "7.2.6", "ДБН В.1.1-7:2016 п. 7.2.6", "https://dbn.co.ua/load/normativy/dbn/1-1-0-88"),
+                "Д": (50.0, "7.2.6", "ДБН В.1.1-7:2016 п. 7.2.6", "https://dbn.co.ua/load/normativy/dbn/1-1-0-88"),
             }
             cat_info = max_dist_map.get(cat_upper, max_dist_map["В"]) if cat_upper else max_dist_map["В"]
             max_allowed, code_sub, def_code, def_url = cat_info
@@ -340,7 +340,7 @@ class FireCodeCheckerAgent:
                 dbn_code, src_url = find_rule(
                     "7.3.3",
                     "ДБН В.1.1-7:2016 п. 7.3.3",
-                    "https://online.budstandart.com/ua/catalog/doc-page.html?id_doc=66189#p7.3.3",
+                    "https://online.budstandart.com/ua/catalog/doc-page.html?id_doc=68456",
                 )
                 defects.append(
                     DefectItem(
@@ -359,7 +359,7 @@ class FireCodeCheckerAgent:
                 dbn_code, src_url = find_rule(
                     "7.2.8",
                     "ДБН В.1.1-7:2016 п. 7.2.8",
-                    "https://dbn.co.ua/load/normativy/dbn/dbn_v_1_1_7_2016/1-1-0-1724#p7.2.8",
+                    "https://dbn.co.ua/load/normativy/dbn/1-1-0-88",
                 )
                 defects.append(
                     DefectItem(
@@ -376,7 +376,7 @@ class FireCodeCheckerAgent:
             dbn_code, src_url = find_rule(
                 "7.2.8",
                 "ДБН В.1.1-7:2016 п. 7.2.8",
-                "https://dbn.co.ua/load/normativy/dbn/dbn_v_1_1_7_2016/1-1-0-1724#p7.2.8",
+                "https://dbn.co.ua/load/normativy/dbn/1-1-0-88",
             )
             defects.append(
                 DefectItem(
@@ -394,7 +394,7 @@ class FireCodeCheckerAgent:
                 dbn_code, src_url = find_rule(
                     "7.2.10",
                     "ДБН В.1.1-7:2016 п. 7.2.10",
-                    "https://online.budstandart.com/ua/catalog/doc-page.html?id_doc=66189#p7.2.10",
+                    "https://online.budstandart.com/ua/catalog/doc-page.html?id_doc=68456",
                 )
                 defects.append(
                     DefectItem(
@@ -417,7 +417,7 @@ class FireCodeCheckerAgent:
                 dbn_code, src_url = find_rule(
                     "7.2.2",
                     "ДБН В.1.1-7:2016 п. 7.2.2",
-                    "https://e-construction.gov.ua/dbn/v.1.1-7-2016#p7.2.2",
+                    "https://e-construction.gov.ua/laws_detail/3080743763845318619",
                 )
                 defects.append(
                     DefectItem(
@@ -436,7 +436,7 @@ class FireCodeCheckerAgent:
                 dbn_code, src_url = find_rule(
                     "7.2.1",
                     "ДБН В.1.1-7:2016 п. 7.2.1",
-                    "https://e-construction.gov.ua/dbn/v.1.1-7-2016#p7.2.1",
+                    "https://e-construction.gov.ua/laws_detail/3080743763845318619",
                 )
                 defects.append(
                     DefectItem(
@@ -453,7 +453,7 @@ class FireCodeCheckerAgent:
             dbn_code, src_url = find_rule(
                 "7.3.1",
                 "ДБН В.1.1-7:2016 п. 7.3.1",
-                "https://dbn.co.ua/load/normativy/dbn/dbn_v_1_1_7_2016/1-1-0-1724#p7.3.1",
+                "https://dbn.co.ua/load/normativy/dbn/1-1-0-88",
             )
             defects.append(
                 DefectItem(
@@ -470,7 +470,7 @@ class FireCodeCheckerAgent:
             dbn_code, src_url = find_rule(
                 "5.1",
                 "ДБН В.2.5-56:2014 п. 5.1 (Таблиця А.1 — СПС)",
-                "https://e-construction.gov.ua/dbn/v.2.5-56-2014#p5.1",
+                "https://e-construction.gov.ua/laws_detail/3778939933176104875",
             )
             defects.append(
                 DefectItem(
@@ -492,7 +492,7 @@ class FireCodeCheckerAgent:
                 dbn_code, src_url = find_rule(
                     "6.1",
                     "ДБН В.2.5-56:2014 п. 6.1 (Таблиця А.1 — АСПГ)",
-                    "https://e-construction.gov.ua/dbn/v.2.5-56-2014#p6.1",
+                    "https://e-construction.gov.ua/laws_detail/3778939933176104875",
                 )
                 defects.append(
                     DefectItem(
@@ -509,7 +509,7 @@ class FireCodeCheckerAgent:
             dbn_code, src_url = find_rule(
                 "15.2.2",
                 "ДБН Б.2.2-12:2019 п. 15.2.2 (Таблиця 15.2)",
-                "https://e-construction.gov.ua/dbn/b.2.2-12-2019#p15.2.2",
+                "https://e-construction.gov.ua/laws_detail/3260441209981634046",
             )
             defects.append(
                 DefectItem(
@@ -526,7 +526,7 @@ class FireCodeCheckerAgent:
             dbn_code, src_url = find_rule(
                 "15.3.1",
                 "ДБН Б.2.2-12:2019 п. 15.3.1",
-                "https://online.budstandart.com/ua/catalog/doc-page.html?id_doc=83512#p15.3.1",
+                "https://online.budstandart.com/ua/catalog/doc-page.html?id_doc=83211",
             )
             defects.append(
                 DefectItem(
@@ -539,7 +539,7 @@ class FireCodeCheckerAgent:
             )
 
         if not verified_sources:
-            verified_sources = ["https://e-construction.gov.ua/dbn/v.1.1-7-2016"]
+            verified_sources = ["https://e-construction.gov.ua/laws_detail/3080743763845318619"]
 
         status = "FAILED" if defects else "PASSED"
         if defects:
