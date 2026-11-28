@@ -1,8 +1,10 @@
 import os
+import re
 import sys
 import logging
 from dotenv import load_dotenv
 from telegram import Update
+from telegram.error import BadRequest
 from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, ContextTypes, filters
 
 from src.agent import FireCodeCheckerAgent
@@ -29,29 +31,71 @@ logging.getLogger("telegram").setLevel(logging.WARNING)
 
 agent = FireCodeCheckerAgent()
 
+FIELD_LABELS_UA = {
+    "room_name": "Назва об'єкта",
+    "category": "Категорія",
+    "area_sqm": "Площа (м²)",
+    "height_m": "Висота стелі (м)",
+    "occupancy": "Кількість людей",
+    "doors_count": "Кількість виходів",
+    "door_height_m": "Висота дверей (м)",
+    "door_width_m": "Ширина дверей (м)",
+    "door_opening": "Відчинення дверей",
+    "wall_finish": "Оздоблення стін",
+    "evac_distance_m": "Відстань евакуації (м)",
+    "sps_installed": "Наявність СПС",
+    "aspg_installed": "Наявність АСПГ",
+    "fire_distance_m": "Протипожежний розрив (м)",
+    "fire_road_width_m": "Ширина пожежного проїзду (м)",
+}
+
+
+async def safe_reply_text(update: Update, text: str) -> None:
+    """
+    Безпечна відправка повідомлення в Telegram:
+    спочатку намагається надіслати з Markdown-форматуванням (конвертуючи ** у * для Telegram Markdown v1),
+    а при помилці парсингу сутностей (BadRequest: Can't parse entities) — автоматично надсилає чистим текстом.
+    """
+    if not update.message:
+        return
+    try:
+        # У Telegram Markdown v1 жирний шрифт позначається одинарною зірочкою *текст*
+        tg_md_text = re.sub(r"\*\*([^*]+)\*\*", r"*\1*", text)
+        await update.message.reply_text(
+            tg_md_text,
+            parse_mode="Markdown",
+            disable_web_page_preview=True,
+        )
+    except BadRequest:
+        clean_plain = text.replace(r"\_", "_").replace("**", "").replace("_", "")
+        await update.message.reply_text(
+            clean_plain,
+            disable_web_page_preview=True,
+        )
+
 
 async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.message:
         return
     first_name = update.effective_user.first_name if update.effective_user else None
     welcome = (
-        f"🏗 Вітаю{', **' + first_name + '**' if first_name else ''}! Я — ваш **Будівельний AI Експерт** (`FireCodeCheckerAgent`).\n\n"
+        f"🏗 Вітаю{', *' + first_name + '*' if first_name else ''}! Я — ваш *Будівельний AI Експерт* (`FireCodeCheckerAgent`).\n\n"
         "Я допомагаю інженерам, архітекторам та проєктантам перевіряти будівельні рішення і знаходити точні вимоги нормативної бази України "
-        "(**ДБН В.1.1-7:2016**, **ДБН В.2.5-56:2014**, **ДБН В.2.2-9:2018**, **ДБН В.2.2-15:2019**, **ДБН Б.2.2-12:2019**, **ДСТУ CEN/TS 54-14:2021**, **ДСТУ EN 54-4:2003**).\n\n"
-        "💬 **Що я вмію:**\n"
-        "1️⃣ **Консультації у довільному форматі:** поставте будь-яке питання (наприклад: _«Яка максимальна відстань евакуації для категорії В?»_), і я відповім за шаблоном із посиланням на конкретний пункт ДБН.\n"
-        "2️⃣ **Нормативний аудит приміщення:** надішліть параметри об'єкта для автоматичної перевірки на відповідність ДБН.\n"
-        "3️⃣ **Пам'ять діалогу:** я запам'ятовую ваше ім'я та параметри поточного об'єкта — у наступних повідомленнях можна змінювати лише окремі характеристики (наприклад: _«А якщо зменшити відстань до 20м і додати 40 людей?»_).\n\n"
-        "📋 **Приклад запиту на аудит:**\n"
+        "(*ДБН В.1.1-7:2016*, *ДБН В.2.5-56:2014*, *ДБН В.2.2-9:2018*, *ДБН В.2.2-15:2019*, *ДБН Б.2.2-12:2019*, *ДСТУ CEN/TS 54-14:2021*, *ДСТУ EN 54-4:2003*).\n\n"
+        "💬 *Що я вмію:*\n"
+        "1️⃣ *Консультації у довільному форматі:* поставте будь-яке питання (наприклад: «Яка максимальна відстань евакуації для категорії В?»), і я відповім за шаблоном із посиланням на конкретний пункт ДБН.\n"
+        "2️⃣ *Нормативний аудит приміщення:* надішліть параметри об'єкта для автоматичної перевірки на відповідність ДБН.\n"
+        "3️⃣ *Пам'ять діалогу:* я запам'ятовую ваше ім'я та параметри поточного об'єкта — у наступних повідомленнях можна змінювати лише окремі характеристики.\n\n"
+        "📋 *Приклад запиту на аудит:*\n"
         "`Привіт, мене звати Ігор. Перевірити приміщення: Складський комплекс, площа 250 кв.м, категорія В, кількість людей в приміщенні — 30, оздоблення стін — Г1, відстань до виходу — 35м.`\n\n"
-        "🛠 **Команди:**\n"
+        "🛠 *Команди:*\n"
         "• `/start` — привітання та довідка\n"
         "• `/memory` — що бот пам'ятає про вас та поточний об'єкт\n"
         "• `/reset` — очистити пам'ять об'єкта (почати новий об'єкт)\n"
         "• `/dbn` — список нормативних PDF-документів у базі RAG\n"
         "• `/logs` — останні 5 записів перевірок у БД"
     )
-    await update.message.reply_text(welcome, parse_mode="Markdown")
+    await safe_reply_text(update, welcome)
 
 
 async def memory_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -64,16 +108,20 @@ async def memory_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     user_name = session.get("user_name") or "Не вказано"
     ctx = session.get("room_context") or {}
 
-    ctx_lines = [f"  • `{k}`: **{v}**" for k, v in ctx.items() if v is not None]
-    ctx_block = "\n".join(ctx_lines) if ctx_lines else "  _(поки немає збереженого об'єкта)_"
+    ctx_lines = []
+    for k, v in ctx.items():
+        if v is not None:
+            label = FIELD_LABELS_UA.get(k, k)
+            ctx_lines.append(f"  • {label}: *{v}*")
+    ctx_block = "\n".join(ctx_lines) if ctx_lines else "  (поки немає збереженого об'єкта)"
 
     msg = (
-        f"🧠 **Пам'ять сесії (chat_id: {chat_id}):**\n"
-        f"👤 **Ім'я користувача:** {user_name}\n\n"
-        f"🏢 **Ключові елементи поточного запиту:**\n{ctx_block}\n\n"
-        f"💬 **Збережених повідомлень у діалозі:** {len(history)}"
+        f"🧠 *Пам'ять сесії (chat ID: {chat_id}):*\n"
+        f"👤 *Ім'я користувача:* {user_name}\n\n"
+        f"🏢 *Ключові елементи поточного запиту:*\n{ctx_block}\n\n"
+        f"💬 *Збережених повідомлень у діалозі:* {len(history)}"
     )
-    await update.message.reply_text(msg, parse_mode="Markdown")
+    await safe_reply_text(update, msg)
 
 
 async def reset_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -81,8 +129,9 @@ async def reset_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.message:
         return
     clear_user_session(update.message.chat_id, keep_name=True)
-    await update.message.reply_text(
-        "🔄 Контекст поточного приміщення очищено (ваше ім'я збережено). Можете надсилати новий об'єкт для перевірки!"
+    await safe_reply_text(
+        update,
+        "🔄 Контекст поточного приміщення очищено (ваше ім'я збережено). Можете надсилати новий об'єкт для перевірки!",
     )
 
 
@@ -90,12 +139,12 @@ async def dbn_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Команда /dbn — переіндексовує папку data/dbn_docs/ і виводить перелік нормативних документів ДБН у RAG."""
     if not update.message:
         return
-    docs = get_rag_engine().reindex()
-    lines = ["📚 **Нормативні документи ДБН у базі знань RAG (оновлено):**\n"]
+    docs = get_rag_engine().list_indexed_documents()
+    lines = ["📚 *Нормативні документи ДБН та ДСТУ у базі знань RAG:*\n"]
     for idx, d in enumerate(docs, start=1):
-        unit = "стор." if d["doc_file"].lower().endswith(".pdf") else "правил"
-        lines.append(f"{idx}. **{d['doc_title']}** _({d['rules_count']} {unit})_")
-    await update.message.reply_text("\n".join(lines), parse_mode="Markdown")
+        safe_title = d["doc_title"].replace("_", r"\_")
+        lines.append(f"{idx}. {safe_title}")
+    await safe_reply_text(update, "\n".join(lines))
 
 
 async def logs_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -107,17 +156,17 @@ async def logs_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     print(format_logs_for_console(logs, stats=stats), flush=True)
 
     if not logs:
-        await update.message.reply_text("📭 У базі даних ще немає записів для цього чату.")
+        await safe_reply_text(update, "📭 У базі даних ще немає записів для цього чату.")
         return
 
-    lines = ["📊 Останні перевірки з БД SQLite:"]
+    lines = ["📊 *Останні перевірки з БД SQLite:*"]
     for row in logs:
         icon = "🟢" if row["status"] == "PASSED" else "🔴"
         lines.append(
             f"{icon} #{row['log_id']} | {row['room_name']} — {row['status']} "
             f"(порушень: {row['defects_count']}, токенів: {row['tokens_total']})"
         )
-    await update.message.reply_text("\n".join(lines))
+    await safe_reply_text(update, "\n".join(lines))
 
 
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -135,21 +184,11 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         print_trace=True,
     )
     if not result["success"]:
-        await update.message.reply_text(result["error"])
+        await safe_reply_text(update, result["error"])
         return
 
     if not result.get("delivered_via_api", False):
-        try:
-            await update.message.reply_text(
-                result["formatted_telegram_message"],
-                parse_mode="Markdown",
-                disable_web_page_preview=True,
-            )
-        except Exception:
-            await update.message.reply_text(
-                result["formatted_telegram_message"].replace(r"\_", "_"),
-                disable_web_page_preview=True,
-            )
+        await safe_reply_text(update, result["formatted_telegram_message"])
 
 
 def run_telegram_bot() -> None:
