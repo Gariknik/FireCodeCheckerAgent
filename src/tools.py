@@ -6,7 +6,7 @@ import requests
 from dotenv import load_dotenv
 
 from src.schemas import FireSafetyReportOutput
-from src.database import insert_inspection_log
+from src.database import insert_inspection_log, DEFAULT_DB_PATH
 from src.rag import get_rag_engine
 
 load_dotenv()
@@ -115,6 +115,7 @@ def log_inspection_result(
     tokens_prompt: int,
     tokens_completion: int,
     estimated_cost_usd: float,
+    db_path: str = DEFAULT_DB_PATH,
 ) -> Dict[str, Any]:
     """
     Зберігає лог аудиту та витрати токенів у БД SQLite building_project.db.
@@ -129,4 +130,5 @@ def log_inspection_result(
         tokens_prompt=tokens_prompt,
         tokens_completion=tokens_completion,
         estimated_cost_usd=estimated_cost_usd,
+        db_path=db_path,
     )

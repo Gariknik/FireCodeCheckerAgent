@@ -229,12 +229,12 @@ class FireCodeCheckerAgent:
         # Системи протипожежного захисту (ДБН В.2.5-56:2014): СПС та АСПГ
         if re.search(r"(?:без\s+спс|спс\s+відсутн|немає\s+спс|без\s+пожежної\s+сигналізації)", raw_text, flags=re.IGNORECASE):
             extracted["sps_installed"] = False
-        elif re.search(r"(?:є\s+спс|спс\s+встановлен|обладнан[оа]\s+спс)", raw_text, flags=re.IGNORECASE):
+        elif re.search(r"(?:(?:є|додай|встановили|встановити|обладнан[оа]|з)\s+спс|спс\s+(?:встановлен|є))", raw_text, flags=re.IGNORECASE):
             extracted["sps_installed"] = True
 
         if re.search(r"(?:без\s+аспг|аспг\s+відсутн|немає\s+аспг|без\s+пожежогасіння)", raw_text, flags=re.IGNORECASE):
             extracted["aspg_installed"] = False
-        elif re.search(r"(?:є\s+аспг|аспг\s+встановлен|обладнан[оа]\s+аспг)", raw_text, flags=re.IGNORECASE):
+        elif re.search(r"(?:(?:є|додай|встановили|встановити|обладнан[оа]|з)\s+аспг|аспг\s+(?:встановлен|є))", raw_text, flags=re.IGNORECASE):
             extracted["aspg_installed"] = True
 
         # Протипожежна відстань та пожежний проїзд (ДБН Б.2.2-12:2019)
@@ -268,7 +268,11 @@ class FireCodeCheckerAgent:
         partial = self.extract_partial_room_fields(raw_text)
         merged: Dict[str, Any] = {}
         if existing_context:
-            merged.update({k: v for k, v in existing_context.items() if v is not None})
+            new_name = partial.get("room_name")
+            old_name = existing_context.get("room_name")
+            # Якщо користувач явно вказав назву ІНШОГО приміщення — не переносимо старі параметри попереднього об'єкта
+            if not (new_name and old_name and new_name.strip().lower() != old_name.strip().lower()):
+                merged.update({k: v for k, v in existing_context.items() if v is not None})
         merged.update({k: v for k, v in partial.items() if v is not None})
 
         room_input = BuildingRoomInput(**merged)
@@ -767,6 +771,7 @@ class FireCodeCheckerAgent:
             tokens_prompt=tokens_prompt_total,
             tokens_completion=tokens_completion_total,
             estimated_cost_usd=estimated_cost_usd,
+            db_path=self.db_path,
         )
         _emit(
             f"Action: log_inspection_result(chat_id={chat_id}, room_name={report.room_name!r}, "

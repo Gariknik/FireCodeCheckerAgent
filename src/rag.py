@@ -674,31 +674,38 @@ class DBNHybridRAG:
             try:
                 with conn:
                     conn.execute(CREATE_RAG_TABLE_SQL)
-                    for ch in self.chunks:
-                        conn.execute(
-                            """
-                            INSERT INTO rag_chunks (
-                                doc_file, doc_title, dbn_code, rule_text,
-                                source_url, keywords_json, tfidf_vector_json
-                            ) VALUES (?, ?, ?, ?, ?, ?, ?)
-                            ON CONFLICT(dbn_code) DO UPDATE SET
-                                doc_file = excluded.doc_file,
-                                doc_title = excluded.doc_title,
-                                rule_text = excluded.rule_text,
-                                source_url = excluded.source_url,
-                                keywords_json = excluded.keywords_json,
-                                tfidf_vector_json = excluded.tfidf_vector_json
-                            """,
-                            (
-                                ch["doc_file"],
-                                ch["doc_title"],
-                                ch["dbn_code"],
-                                ch["rule_text"],
-                                ch["source_url"],
-                                json.dumps(ch["keywords"], ensure_ascii=False),
-                                json.dumps(ch["tfidf_vector"], ensure_ascii=False),
-                            ),
+                    cur = conn.execute("SELECT COUNT(*) FROM rag_chunks")
+                    existing_count = cur.fetchone()[0]
+                    if existing_count == len(self.chunks):
+                        return
+                    rows_to_insert = [
+                        (
+                            ch["doc_file"],
+                            ch["doc_title"],
+                            ch["dbn_code"],
+                            ch["rule_text"],
+                            ch["source_url"],
+                            json.dumps(ch["keywords"], ensure_ascii=False),
+                            json.dumps(ch["tfidf_vector"], ensure_ascii=False),
                         )
+                        for ch in self.chunks
+                    ]
+                    conn.executemany(
+                        """
+                        INSERT INTO rag_chunks (
+                            doc_file, doc_title, dbn_code, rule_text,
+                            source_url, keywords_json, tfidf_vector_json
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(dbn_code) DO UPDATE SET
+                            doc_file = excluded.doc_file,
+                            doc_title = excluded.doc_title,
+                            rule_text = excluded.rule_text,
+                            source_url = excluded.source_url,
+                            keywords_json = excluded.keywords_json,
+                            tfidf_vector_json = excluded.tfidf_vector_json
+                        """,
+                        rows_to_insert,
+                    )
             finally:
                 conn.close()
         except sqlite3.Error:

@@ -101,10 +101,15 @@ def upsert_user_session(
 
     merged_context = dict(current.get("room_context") or {})
     if room_context is not None:
-        # Якщо змінилася назва приміщення на інше нове приміщення, або передано нові ключі — оновлюємо
-        for k, v in room_context.items():
-            if v is not None:
-                merged_context[k] = v
+        new_room_name = room_context.get("room_name")
+        old_room_name = merged_context.get("room_name")
+        # Якщо користувач почав перевірку іншого (нового) приміщення — замінюємо контекст приміщення на новий
+        if new_room_name and old_room_name and new_room_name.strip().lower() != old_room_name.strip().lower():
+            merged_context = {k: v for k, v in room_context.items() if v is not None}
+        else:
+            for k, v in room_context.items():
+                if v is not None:
+                    merged_context[k] = v
 
     conn = sqlite3.connect(db_path, timeout=10.0)
     try:

@@ -13,6 +13,7 @@ from src.tools import (
 )
 from src.agent import FireCodeCheckerAgent
 from src.rag import get_rag_engine
+from src.console_style import colorize_react_block
 from src.database import (
     init_db,
     insert_inspection_log,
@@ -375,6 +376,103 @@ class TestFireCodeCheckerAgent(unittest.TestCase):
         res_err = self.agent.run_react_inspection(chat_id=987654323, message_text=msg_invalid, use_memory=False)
         self.assertFalse(res_err["success"])
         self.assertIn("Помилка валідації вхідних даних", res_err["error"])
+
+    # -------------------------------------------------------------------------
+    # 7. Додаткові аудиторські тести крайових випадків (Сесії, OCR-чанкінг, LLM RAG, Console Style)
+    # -------------------------------------------------------------------------
+    def test_switching_to_new_room_resets_previous_room_defects(self) -> None:
+        chat_id = 555666777
+        # Об'єкт 1 має дефекти: Г3 та без СПС
+        res1 = self.agent.handle_conversation(
+            chat_id=chat_id,
+            message_text="Перевірити приміщення: Цех 1, площа 150 кв.м, категорія Б, оздоблення стін — Г3, без СПС",
+        )
+        self.assertEqual(res1["report"]["status"], "FAILED")
+        self.assertEqual(res1["report"]["defects_count"], 2)
+
+        # Користувач без /reset починає перевіряти ІНШЕ приміщення ("Офіс 205") — старі дефекти Г3 та без СПС не повинні перенестися!
+        res2 = self.agent.handle_conversation(
+            chat_id=chat_id,
+            message_text="Перевірити приміщення: Офіс 205, площа 45 кв.м, відстань до виходу — 10м",
+        )
+        self.assertEqual(res2["report"]["room_name"], "Офіс 205")
+        self.assertEqual(res2["report"]["status"], "PASSED")
+        self.assertEqual(res2["report"]["defects_count"], 0)
+
+        # Перевірка /reset (clear_user_session зі збереженням імені)
+        self.agent.handle_conversation(chat_id=chat_id, message_text="Привіт, мене звати Олена")
+        clear_user_session(chat_id, keep_name=True, db_path=self.test_db_path)
+        sess = get_user_session(chat_id, db_path=self.test_db_path)
+        self.assertEqual(sess["user_name"], "Олена")
+        self.assertEqual(sess["room_context"], {})
+
+    def test_followup_remediation_of_sps_and_aspg_in_dialogue(self) -> None:
+        chat_id = 888999000
+        # Крок 1: Логістичний склад 1200 м² категорії В без СПС та без АСПГ -> FAILED (2 дефекти)
+        res1 = self.agent.handle_conversation(
+            chat_id=chat_id,
+            message_text="Перевірити приміщення: Термінал Б, площа 1200 кв.м, категорія В, без СПС, без АСПГ",
+        )
+        self.assertEqual(res1["report"]["status"], "FAILED")
+        self.assertEqual(res1["report"]["defects_count"], 2)
+
+        # Крок 2: Уточнення в діалозі "Додай СПС та встановили АСПГ" -> PASSED (0 дефектів)
+        res2 = self.agent.handle_conversation(
+            chat_id=chat_id,
+            message_text="Додай СПС та встановили АСПГ",
+        )
+        self.assertEqual(res2["report"]["room_name"], "Термінал Б")
+        self.assertEqual(res2["report"]["status"], "PASSED")
+        self.assertEqual(res2["report"]["defects_count"], 0)
+
+    def test_ocr_rag_retrieval_across_all_7_pdfs_and_llm_answer_generation(self) -> None:
+        rag = get_rag_engine()
+        # Перевіряємо, що повний OCR-корпус містить понад 1500 чанків з усіх 7 PDF
+        self.assertGreater(len(rag.chunks), 1500)
+
+        # Пошук специфічного пункту з OCR-розпізнаних сторінок ДБН В.2.5-56:2014 (кнопки дистанційного пуску в шафах ПКК)
+        hits_pkk = search_fire_code_web("кнопки дистанційного пуску пожежних насосів у шафах пожежних кран-комплектів")
+        self.assertTrue(len(hits_pkk) > 0)
+        self.assertTrue(any("2.5-56" in h["dbn_code"] for h in hits_pkk))
+
+        # Пошук по ДСТУ CEN/TS 54-14:2021 (радіус дії точкових димових сповіщувачів)
+        hits_54_14 = search_fire_code_web("максимальний радіус дії точкових димових пожежних сповіщувачів 54-14")
+        self.assertTrue(any("54-14" in h["dbn_code"] for h in hits_54_14))
+
+        # Пошук по ДСТУ EN 54-4:2003 (резервне живлення 24 або 72 години)
+        hits_54_4 = search_fire_code_web("час роботи від акумуляторної батареї резервне живлення 24 години 72 години 54-4")
+        self.assertTrue(any("54-4" in h["dbn_code"] for h in hits_54_4))
+
+        # Перевірка виклику LLM-генерації у handle_conversation за допомогою mock
+        with patch.object(
+            self.agent,
+            "_generate_llm_rag_answer",
+            return_value="Експертна LLM-відповідь за ДБН В.2.5-56:2014 п. 11.3.1.4",
+        ):
+            res_llm = self.agent.handle_conversation(
+                chat_id=123321,
+                message_text="Де розміщуються кнопки дистанційного пуску пожежних насосів за ДБН В.2.5-56?",
+            )
+            self.assertEqual(res_llm["mode"], "CONVERSATION")
+            self.assertIn("Експертна LLM-відповідь", res_llm["formatted_telegram_message"])
+
+    def test_console_style_colorize_all_react_block_types(self) -> None:
+        sample_trace = (
+            "Thought: Тестування gemini-3.5-flash-lite та openai/gpt-4o-mini\n"
+            "Validation: BuildingRoomInput(room_name='Тест') -> VALID.\n"
+            "Validation Error: Помилка площі\n"
+            'Action: search_fire_code_web(query="ДБН")\n'
+            "Observation: []\n"
+            'Observation: [{"dbn_code": "ДБН В.1.1-7:2016 п. 7.2.5", "rule_text": "25 м", "source_url": "https://e-construction.gov.ua"}]\n'
+            "Final Answer: Статус: FAILED"
+        )
+        colored = colorize_react_block(sample_trace)
+        self.assertIn("🧠 Thought:", colored)
+        self.assertIn("✅ Validation:", colored)
+        self.assertIn("❌ Validation Error:", colored)
+        self.assertIn("⚡ Action:", colored)
+        self.assertIn("🔎 Observation:", colored)
+        self.assertIn("🏁 Final Answer:", colored)
 
 
 if __name__ == "__main__":
