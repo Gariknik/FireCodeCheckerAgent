@@ -67,7 +67,8 @@ async def safe_reply_text(update: Update, text: str) -> None:
             disable_web_page_preview=True,
         )
     except BadRequest:
-        clean_plain = text.replace(r"\_", "_").replace("**", "").replace("_", "")
+        # Важливо: не видаляємо символ '_', щоб не пошкодити URL-адреси виду laws_detail або id_doc!
+        clean_plain = text.replace(r"\_", "_").replace("**", "")
         await update.message.reply_text(
             clean_plain,
             disable_web_page_preview=True,
@@ -112,12 +113,14 @@ async def memory_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     for k, v in ctx.items():
         if v is not None:
             label = FIELD_LABELS_UA.get(k, k)
-            ctx_lines.append(f"  • {label}: *{v}*")
+            safe_val = str(v).replace("_", r"\_").replace("*", "")
+            ctx_lines.append(f"  • {label}: *{safe_val}*")
     ctx_block = "\n".join(ctx_lines) if ctx_lines else "  (поки немає збереженого об'єкта)"
 
+    safe_user = str(user_name).replace("_", r"\_").replace("*", "")
     msg = (
         f"🧠 *Пам'ять сесії (chat ID: {chat_id}):*\n"
-        f"👤 *Ім'я користувача:* {user_name}\n\n"
+        f"👤 *Ім'я користувача:* {safe_user}\n\n"
         f"🏢 *Ключові елементи поточного запиту:*\n{ctx_block}\n\n"
         f"💬 *Збережених повідомлень у діалозі:* {len(history)}"
     )
@@ -162,8 +165,9 @@ async def logs_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     lines = ["📊 *Останні перевірки з БД SQLite:*"]
     for row in logs:
         icon = "🟢" if row["status"] == "PASSED" else "🔴"
+        safe_room = str(row["room_name"]).replace("_", r"\_").replace("*", "")
         lines.append(
-            f"{icon} #{row['log_id']} | {row['room_name']} — {row['status']} "
+            f"{icon} #{row['log_id']} | {safe_room} — {row['status']} "
             f"(порушень: {row['defects_count']}, токенів: {row['tokens_total']})"
         )
     await safe_reply_text(update, "\n".join(lines))

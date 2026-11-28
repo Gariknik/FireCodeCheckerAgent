@@ -1,10 +1,13 @@
+import asyncio
 import os
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import patch, MagicMock, AsyncMock
 from pydantic import ValidationError
+from telegram.error import BadRequest
 
 from src.schemas import BuildingRoomInput, DefectItem, FireSafetyReportOutput
+from src.bot import start_cmd, memory_cmd, reset_cmd, dbn_cmd, logs_cmd, handle_message, safe_reply_text
 from src.tools import (
     search_fire_code_web,
     send_telegram_report,
@@ -497,6 +500,68 @@ class TestFireCodeCheckerAgent(unittest.TestCase):
         self.assertEqual(res3["mode"], "CONVERSATION")
         self.assertIn("📘 **НОРМАТИВНА ДОВІДКА ЗА ДБН / ДСТУ**", res3["formatted_telegram_message"])
         self.assertIn("Пункт 11.3.1.4 ДБН В.2.5-56:2014", res3["formatted_telegram_message"])
+
+    def test_all_telegram_bot_commands_and_fallback(self) -> None:
+        """Перевіряє працездатність усіх команд Telegram-бота: /start, /memory, /dbn, /logs, /reset та handle_message."""
+        async def _run_all_commands() -> None:
+            update = MagicMock()
+            update.effective_user.first_name = "Ігор"
+            update.message.chat_id = 484076222
+            update.message.reply_text = AsyncMock()
+            context = MagicMock()
+
+            # 1. /start
+            await start_cmd(update, context)
+            self.assertTrue(update.message.reply_text.called)
+            start_arg = update.message.reply_text.call_args[0][0]
+            self.assertIn("Будівельний AI Експерт", start_arg)
+
+            # 2. handle_message (аудит приміщення, щоб заповнити сесію та БД)
+            update.message.text = "Перевірити приміщення: Склад_1, площа 250 кв.м, категорія В, відстань до виходу — 35м"
+            update.message.reply_text.reset_mock()
+            await handle_message(update, context)
+            self.assertTrue(update.message.reply_text.called)
+
+            # 3. /memory (із заповненою сесією та спецсимволом '_' у назві Склад_1)
+            update.message.reply_text.reset_mock()
+            await memory_cmd(update, context)
+            self.assertTrue(update.message.reply_text.called)
+            mem_arg = update.message.reply_text.call_args[0][0]
+            self.assertIn("Пам'ять сесії", mem_arg)
+            self.assertIn("Назва об'єкта", mem_arg)
+
+            # 4. /dbn
+            update.message.reply_text.reset_mock()
+            await dbn_cmd(update, context)
+            self.assertTrue(update.message.reply_text.called)
+            dbn_arg = update.message.reply_text.call_args[0][0]
+            self.assertIn("Нормативні документи ДБН та ДСТУ", dbn_arg)
+
+            # 5. /logs
+            update.message.reply_text.reset_mock()
+            await logs_cmd(update, context)
+            self.assertTrue(update.message.reply_text.called)
+
+            # 6. /reset
+            update.message.reply_text.reset_mock()
+            await reset_cmd(update, context)
+            self.assertTrue(update.message.reply_text.called)
+            reset_arg = update.message.reply_text.call_args[0][0]
+            self.assertIn("Контекст поточного приміщення очищено", reset_arg)
+
+            # 7. Перевірка fallback у safe_reply_text при BadRequest (збереження '_' в URL!)
+            update.message.reply_text.reset_mock()
+            update.message.reply_text.side_effect = [BadRequest("Can't parse entities"), None]
+            await safe_reply_text(
+                update,
+                "Тест [ДБН](https://e-construction.gov.ua/laws_detail/3080743763845318619) та ?id_doc=68456",
+            )
+            self.assertEqual(update.message.reply_text.call_count, 2)
+            fallback_text = update.message.reply_text.call_args_list[1][0][0]
+            self.assertIn("laws_detail", fallback_text)
+            self.assertIn("id_doc=68456", fallback_text)
+
+        asyncio.run(_run_all_commands())
 
 
 if __name__ == "__main__":

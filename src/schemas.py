@@ -135,12 +135,17 @@ class NormativeConsultationOutput(BaseModel):
         Формує відповідь на довільне запитання строго за шаблоном із посиланням на норми:
         'Пункт {clause} {doc_code}'.
         """
+        def _escape_md_body(text: str) -> str:
+            # Екрануємо спецсимволи Markdown всередині цитат OCR, щоб формули типу M_min або *примітка* не ламали парсер Telegram
+            return text.replace("_", r"\_").replace("*", "")
+
         user_line = f"👤 Користувач: {self.user_name}\n" if self.user_name else ""
         citations_lines = []
         for idx, c in enumerate(self.citations, start=1):
+            safe_rule = _escape_md_body(c.rule_text)
             citations_lines.append(
                 f"{idx}. **Пункт {c.clause} {c.doc_code}**:\n"
-                f"   «{c.rule_text}»\n"
+                f"   «{safe_rule}»\n"
                 f"   🔗 Посилання: [Пункт {c.clause} {c.doc_code}]({c.source_url})"
             )
         citations_block = "\n\n".join(citations_lines)
@@ -148,14 +153,16 @@ class NormativeConsultationOutput(BaseModel):
         room_footer = ""
         if self.active_room_name:
             area_str = f" (площа {self.active_room_area:g} м²)" if self.active_room_area else ""
+            safe_room = _escape_md_body(self.active_room_name)
             room_footer = (
-                f"\n\n💡 _Об'єкт у пам'яті діалогу: «{self.active_room_name}»{area_str}._"
+                f"\n\n💡 _Об'єкт у пам'яті діалогу: «{safe_room}»{area_str}._"
             )
 
+        safe_q = _escape_md_body(self.question)
         return (
             f"📘 **НОРМАТИВНА ДОВІДКА ЗА ДБН / ДСТУ**\n"
             f"{user_line}"
-            f"❓ **Запитання:** _{self.question}_\n\n"
+            f"❓ **Запитання:** _{safe_q}_\n\n"
             f"✅ **Відповідь:**\n{self.short_answer}\n\n"
             f"📑 **Нормативні посилання:**\n"
             f"{citations_block}"
