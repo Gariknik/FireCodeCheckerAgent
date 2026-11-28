@@ -14,6 +14,10 @@ class BuildingRoomInput(BaseModel):
     door_opening: Optional[str] = Field(default=None, description="Напрямок відчинення дверей (назовні/всередину)")
     wall_finish: Optional[str] = Field(default=None, description="Матеріал оздоблення стін або група горючості (Г1-Г4)")
     evac_distance_m: Optional[float] = Field(default=None, ge=0, description="Фактична відстань евакуації в м")
+    sps_installed: Optional[bool] = Field(default=None, description="Наявність системи пожежної сигналізації (СПС) за ДБН В.2.5-56:2014")
+    aspg_installed: Optional[bool] = Field(default=None, description="Наявність автоматичної системи пожежогасіння (АСПГ) за ДБН В.2.5-56:2014")
+    fire_distance_m: Optional[float] = Field(default=None, ge=0, description="Протипожежна відстань (розрив) між будинками в м за ДБН Б.2.2-12:2019")
+    fire_road_width_m: Optional[float] = Field(default=None, gt=0, description="Ширина пожежного проїзду в м за ДБН Б.2.2-12:2019")
 
     @field_validator("category")
     @classmethod
@@ -31,7 +35,7 @@ class DefectItem(BaseModel):
     parameter: str = Field(description="Параметр, у якому виявлено відхилення")
     actual_value: str = Field(description="Фактичне значення з опису приміщення")
     required_value: str = Field(description="Нормативна вимога ДБН")
-    dbn_code: str = Field(description="Код пункту ДБН В.1.1-7:2016")
+    dbn_code: str = Field(description="Код пункту ДБН")
     source_url: str = Field(description="Посилання на відкрите джерело ДБН")
 
 
@@ -42,21 +46,24 @@ class FireSafetyReportOutput(BaseModel):
     summary_text: str
     defects: List[DefectItem] = Field(default_factory=list)
     verified_sources: List[str] = Field(default_factory=list)
+    user_name: Optional[str] = Field(default=None, description="Ім'я користувача з пам'яті діалогу")
 
     def format_telegram_message(self) -> str:
         """Формує повідомлення для Telegram строго за шаблонами System Prompt."""
         def _safe_md_source(url: str) -> str:
-            # Екрануємо символ '_' у відкритому тексті URL, щоб Telegram Markdown не вважав його курсивом
             return url.replace("_", r"\_")
+
+        user_greeting = f"👤 Користувач: {self.user_name}\n" if self.user_name else ""
 
         if self.status == "PASSED":
             sources_list = [_safe_md_source(s) for s in self.verified_sources]
             sources_str = ", ".join(sources_list) if sources_list else "e-construction.gov.ua"
             return (
                 f"🟢 РЕЗУЛЬТАТ НОРМАТИВНОГО АУДИТУ ДБН В.1.1-7:2016\n"
+                f"{user_greeting}"
                 f"Приміщення: {self.room_name}\n"
                 f"Статус: ВІДПОВІДАЄ НОРМАМ\n\n"
-                f"ℹ️ Усі перевірені характеристики відповідають вимогам ДБН В.1.1-7:2016.\n\n"
+                f"ℹ️ Усі перевірені характеристики відповідають вимогам ДБН.\n\n"
                 f"🔗 Джерело: {sources_str}"
             )
         else:
@@ -70,6 +77,7 @@ class FireSafetyReportOutput(BaseModel):
             sources_block = "\n".join(f"- {_safe_md_source(src)}" for src in self.verified_sources)
             return (
                 f"🔴 РЕЗУЛЬТАТ НОРМАТИВНОГО АУДИТУ ДБН В.1.1-7:2016\n"
+                f"{user_greeting}"
                 f"Приміщення: {self.room_name}\n"
                 f"Статус: ВИЯВЛЕНО ВІДХИЛЕННЯ ({self.defects_count})\n\n"
                 f"❌ Перелік порушень:\n"
@@ -77,4 +85,3 @@ class FireSafetyReportOutput(BaseModel):
                 f"🔗 Перевірені джерела:\n"
                 f"{sources_block}"
             )
-

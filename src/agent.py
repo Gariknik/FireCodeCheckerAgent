@@ -1,13 +1,20 @@
 import json
 import os
 import re
-from typing import Dict, Any, List, Tuple
+from typing import Dict, Any, List, Tuple, Optional
 from dotenv import load_dotenv
 from pydantic import ValidationError
 
 from src.schemas import BuildingRoomInput, DefectItem, FireSafetyReportOutput
 from src.tools import search_fire_code_web, send_telegram_report, log_inspection_result
 from src.console_style import Style, colorize_react_block
+from src.database import (
+    get_user_session,
+    upsert_user_session,
+    add_chat_message,
+    get_chat_history,
+    DEFAULT_DB_PATH,
+)
 
 load_dotenv()
 
@@ -31,13 +38,17 @@ VALIDATION_ERROR_TEMPLATE = (
 
 class FireCodeCheckerAgent:
     """
-    Інженерний AI-агент нормативної перевірки проєктних рішень СПЗ (ДБН В.1.1-7:2016).
-    Реалізує мультимодельний стек та патерн ReAct із суворою Pydantic-валідацією.
+    Інженерний AI-агент нормативної перевірки проєктних рішень СПЗ та ДБН.
+    Підтримує:
+    - Мультидокументний гібридний RAG (ДБН В.1.1-7:2016, В.2.5-56:2014, В.2.2-9:2018, В.2.2-15:2019, Б.2.2-12:2019)
+    - Діалогову пам'ять користувача (запам'ятовує Ім'я користувача та ключові параметри об'єкта між повідомленнями)
+    - Живе спілкування та RAG-консультації за нормами ДБН
     """
 
-    def __init__(self) -> None:
+    def __init__(self, db_path: str = DEFAULT_DB_PATH) -> None:
         self.openrouter_key = os.getenv("OPENROUTER_API_KEY", "")
         self.gemini_key = os.getenv("GEMINI_API_KEY", "")
+        self.db_path = db_path
 
     def _has_live_llm_keys(self) -> bool:
         return bool(
@@ -45,29 +56,68 @@ class FireCodeCheckerAgent:
             or (self.gemini_key and self.gemini_key != "YOUR_GEMINI_KEY")
         )
 
-    def extract_room_input(self, raw_text: str) -> Tuple[BuildingRoomInput, int, int]:
+    @staticmethod
+    def extract_user_name(raw_text: str) -> Optional[str]:
+        """Витягує ім'я користувача, якщо він представився в повідомленні."""
+        patterns = [
+            r"(?:мене\s+звати|мене\s+звуть|моє\s+ім['’]я|називай\s+мене)\s+([А-ЯІЇЄҐA-Z][а-яіїєґa-z'’\-]{1,25})",
+            r"(?:^|[,.!\s])я\s+([А-ЯІЇЄҐA-Z][а-яіїєґa-z'’\-]{2,20})(?=[,.!\s]|$)",
+        ]
+        stop_words = {
+            "хочу", "перевірити", "маю", "прошу", "інженер", "проектант",
+            "питання", "тут", "зараз", "вже", "також", "ще",
+        }
+        for pat in patterns:
+            m = re.search(pat, raw_text.strip(), flags=re.IGNORECASE)
+            if m:
+                candidate = m.group(1).strip()
+                if candidate.lower() not in stop_words:
+                    return candidate.capitalize()
+        return None
+
+    def extract_partial_room_fields(self, raw_text: str) -> Dict[str, Any]:
         """
-        Крок 1: Парсинг Telegram-тексту у Pydantic-модель BuildingRoomInput
-        (Модель: gemini-3.5-flash-lite).
+        Витягує всі згадані в повідомленні параметри приміщення у словник
+        (для первинного створення або часткового оновлення збереженого в пам'яті об'єкта).
         """
         extracted: Dict[str, Any] = {}
 
-        # Назва приміщення
+        # Назва приміщення (явна мітка "приміщення:" / "об'єкт:")
         name_match = re.search(
-            r"(?:приміщення|об'єкт)\s*[:\-—]?\s*([^,\n]+)",
+            r"(?:перевірити\s+)?(?:приміщення|об'єкт)\s*[:\-—]\s*([^,\n]+)",
             raw_text,
             flags=re.IGNORECASE,
         )
+        if not name_match:
+            name_match = re.search(
+                r"(?:перевірити\s+приміщення|об'єкт)\s+([^,\n]+)",
+                raw_text,
+                flags=re.IGNORECASE,
+            )
         if name_match:
-            extracted["room_name"] = name_match.group(1).strip()
+            cand_name = name_match.group(1).strip()
+            if not any(k in cand_name.lower() for k in ["без площі", "без категорії та площі"]):
+                extracted["room_name"] = cand_name
+            else:
+                extracted["room_name"] = cand_name
         else:
             first_chunk = raw_text.split(",")[0].strip()
-            if len(first_chunk) > 2 and not any(k in first_chunk.lower() for k in ["площа", "категорія"]):
+            follow_up_markers = [
+                "а якщо", "що якщо", "зміни", "додай", "нехай", "тепер",
+                "привіт", "вітаю", "мене звати", "як мене", "які вимоги",
+                "яка ", " який ", "скільки", "чи потрібно",
+            ]
+            if (
+                len(first_chunk) > 2
+                and "," in raw_text
+                and not any(k in first_chunk.lower() for k in ["площа", "категорія", "відстань", "людей", "двері", "виходів"])
+                and not any(first_chunk.lower().startswith(m) for m in follow_up_markers)
+            ):
                 extracted["room_name"] = first_chunk
 
         # Категорія (А, Б, В, Г, Д)
         cat_match = re.search(
-            r"категорі[яї]\s*[:\-—]?\s*([АБВГДABVGD])\b",
+            r"категорі[яїю]\s*[:\-—]?\s*([АБВГДABVGD])\b",
             raw_text,
             flags=re.IGNORECASE,
         )
@@ -78,7 +128,7 @@ class FireCodeCheckerAgent:
 
         # Площа (м2 / кв.м)
         area_match = re.search(
-            r"площ[аі]\s*[:\-—]?\s*(-?\d+(?:[.,]\d+)?)\s*(?:кв\.?\s*м|м2|м²)?",
+            r"площ[аіуєю]\s*[:\-—]?\s*(-?\d+(?:[.,]\d+)?)\s*(?:кв\.?\s*м|м2|м²)?",
             raw_text,
             flags=re.IGNORECASE,
         )
@@ -87,7 +137,7 @@ class FireCodeCheckerAgent:
 
         # Висота стелі / приміщення
         height_match = re.search(
-            r"(?:висот[аи]\s+(?:стел[іi]|приміщення)|стеля)\s*[:\-—]?\s*(\d+(?:[.,]\d+)?)\s*м",
+            r"(?:висот[аиу]\s+(?:стел[іi]|приміщення)|стел[яію])\s*[:\-—]?\s*(\d+(?:[.,]\d+)?)\s*м",
             raw_text,
             flags=re.IGNORECASE,
         )
@@ -136,7 +186,7 @@ class FireCodeCheckerAgent:
 
         # Висота дверей
         door_h_match = re.search(
-            r"висот[аи]\s+дверей\s*[:\-—]?\s*(\d+(?:[.,]\d+)?)\s*м",
+            r"висот[аиу]\s+дверей\s*[:\-—]?\s*(\d+(?:[.,]\d+)?)\s*м",
             raw_text,
             flags=re.IGNORECASE,
         )
@@ -145,7 +195,7 @@ class FireCodeCheckerAgent:
 
         # Ширина дверей
         door_w_match = re.search(
-            r"ширин[аи]\s+дверей\s*[:\-—]?\s*(\d+(?:[.,]\d+)?)\s*м",
+            r"ширин[аиу]\s+дверей\s*[:\-—]?\s*(\d+(?:[.,]\d+)?)\s*м",
             raw_text,
             flags=re.IGNORECASE,
         )
@@ -169,14 +219,59 @@ class FireCodeCheckerAgent:
 
         # Відстань евакуації
         evac_match = re.search(
-            r"(?:відстань(?:\s+до\s+виходу|\s+евакуації)?|евакуаці[яї])\s*[:\-—]?\s*(\d+(?:[.,]\d+)?)\s*м",
+            r"(?:відстань(?:\s+до\s+виходу|\s+евакуації)?|евакуаці[яїю])\s*(?:до\s+)?[:\-—]?\s*(\d+(?:[.,]\d+)?)\s*м",
             raw_text,
             flags=re.IGNORECASE,
         )
         if evac_match:
             extracted["evac_distance_m"] = float(evac_match.group(1).replace(",", "."))
 
-        room_input = BuildingRoomInput(**extracted)
+        # Системи протипожежного захисту (ДБН В.2.5-56:2014): СПС та АСПГ
+        if re.search(r"(?:без\s+спс|спс\s+відсутн|немає\s+спс|без\s+пожежної\s+сигналізації)", raw_text, flags=re.IGNORECASE):
+            extracted["sps_installed"] = False
+        elif re.search(r"(?:є\s+спс|спс\s+встановлен|обладнан[оа]\s+спс)", raw_text, flags=re.IGNORECASE):
+            extracted["sps_installed"] = True
+
+        if re.search(r"(?:без\s+аспг|аспг\s+відсутн|немає\s+аспг|без\s+пожежогасіння)", raw_text, flags=re.IGNORECASE):
+            extracted["aspg_installed"] = False
+        elif re.search(r"(?:є\s+аспг|аспг\s+встановлен|обладнан[оа]\s+аспг)", raw_text, flags=re.IGNORECASE):
+            extracted["aspg_installed"] = True
+
+        # Протипожежна відстань та пожежний проїзд (ДБН Б.2.2-12:2019)
+        fire_dist_match = re.search(
+            r"(?:протипожежн[аі]\s+(?:відстань|розрив)|відстань\s+між\s+будинками)\s*[:\-—]?\s*(\d+(?:[.,]\d+)?)\s*м",
+            raw_text,
+            flags=re.IGNORECASE,
+        )
+        if fire_dist_match:
+            extracted["fire_distance_m"] = float(fire_dist_match.group(1).replace(",", "."))
+
+        road_w_match = re.search(
+            r"(?:ширин[аиу]\s+(?:пожежного\s+)?проїзду|пожежний\s+проїзд)\s*[:\-—]?\s*(\d+(?:[.,]\d+)?)\s*м",
+            raw_text,
+            flags=re.IGNORECASE,
+        )
+        if road_w_match:
+            extracted["fire_road_width_m"] = float(road_w_match.group(1).replace(",", "."))
+
+        return extracted
+
+    def extract_room_input(
+        self,
+        raw_text: str,
+        existing_context: Optional[Dict[str, Any]] = None,
+    ) -> Tuple[BuildingRoomInput, int, int]:
+        """
+        Крок 1: Парсинг Telegram-тексту у Pydantic-модель BuildingRoomInput
+        з урахуванням збереженого контексту сесії користувача (Модель: gemini-3.5-flash-lite).
+        """
+        partial = self.extract_partial_room_fields(raw_text)
+        merged: Dict[str, Any] = {}
+        if existing_context:
+            merged.update({k: v for k, v in existing_context.items() if v is not None})
+        merged.update({k: v for k, v in partial.items() if v is not None})
+
+        room_input = BuildingRoomInput(**merged)
         tokens_p = max(120, len(raw_text) * 2)
         tokens_c = 65
         return room_input, tokens_p, tokens_c
@@ -185,9 +280,10 @@ class FireCodeCheckerAgent:
         self,
         room: BuildingRoomInput,
         retrieved_rules: List[Dict[str, str]],
+        user_name: Optional[str] = None,
     ) -> Tuple[FireSafetyReportOutput, int, int]:
         """
-        Крок 3: Перевірка числових та логічних обмежень ДБН В.1.1-7:2016 і формування FireSafetyReportOutput
+        Крок 3: Перевірка числових та логічних обмежень по кількох ДБН і формування FireSafetyReportOutput
         (Модель: deepseek-v4-flash-0731).
         """
         defects: List[DefectItem] = []
@@ -199,7 +295,10 @@ class FireCodeCheckerAgent:
 
         def find_rule(code_sub: str, default_code: str, default_url: str) -> Tuple[str, str]:
             for r in retrieved_rules:
-                if r["dbn_code"].endswith(f"п. {code_sub}") or r["dbn_code"] == code_sub:
+                if r["dbn_code"].endswith(f"п. {code_sub}") or r["dbn_code"] == code_sub or code_sub in r["dbn_code"]:
+                    # Захист від колізії 7.2.1 vs 7.2.10
+                    if code_sub == "7.2.1" and "7.2.10" in r["dbn_code"]:
+                        continue
                     return r["dbn_code"], r["source_url"]
             if default_url not in verified_sources:
                 verified_sources.append(default_url)
@@ -207,7 +306,7 @@ class FireCodeCheckerAgent:
 
         cat_upper = room.category.upper() if room.category else None
 
-        # 1. Перевірка граничної відстані евакуації
+        # 1. Перевірка граничної відстані евакуації (ДБН В.1.1-7:2016)
         if room.evac_distance_m is not None:
             max_dist_map = {
                 "А": (15.0, "7.2.4", "ДБН В.1.1-7:2016 п. 7.2.4", "https://e-construction.gov.ua/dbn/v.1.1-7-2016#p7.2.4"),
@@ -231,7 +330,7 @@ class FireCodeCheckerAgent:
                     )
                 )
 
-        # 2. Перевірка групи горючості оздоблення стін
+        # 2. Перевірка групи горючості оздоблення стін (ДБН В.1.1-7:2016 п. 7.3.3)
         if room.wall_finish is not None:
             if room.wall_finish.upper() in {"Г2", "Г3", "Г4"} and (cat_upper is None or cat_upper in {"А", "Б", "В"}):
                 dbn_code, src_url = find_rule(
@@ -249,7 +348,7 @@ class FireCodeCheckerAgent:
                     )
                 )
 
-        # 3. Перевірка ширини дверей
+        # 3. Перевірка ширини дверей (ДБН В.1.1-7:2016 п. 7.2.8)
         if room.door_width_m is not None:
             min_width = 1.2 if (room.occupancy and room.occupancy > 50) else 0.8
             if room.door_width_m < min_width:
@@ -268,7 +367,7 @@ class FireCodeCheckerAgent:
                     )
                 )
 
-        # 4. Перевірка висоти дверей
+        # 4. Перевірка висоти дверей (ДБН В.1.1-7:2016 п. 7.2.8)
         if room.door_height_m is not None and room.door_height_m < 2.0:
             dbn_code, src_url = find_rule(
                 "7.2.8",
@@ -285,7 +384,7 @@ class FireCodeCheckerAgent:
                 )
             )
 
-        # 5. Напрямок відчинення дверей
+        # 5. Напрямок відчинення дверей (ДБН В.1.1-7:2016 п. 7.2.10)
         if room.door_opening and room.door_opening.lower() == "всередину":
             if cat_upper is None or cat_upper in {"А", "Б", "В"} or (room.occupancy and room.occupancy > 15):
                 dbn_code, src_url = find_rule(
@@ -303,7 +402,7 @@ class FireCodeCheckerAgent:
                     )
                 )
 
-        # 6. Кількість дверей (евакуаційних виходів) та кількість людей в приміщенні
+        # 6. Кількість дверей (евакуаційних виходів) (ДБН В.1.1-7:2016 п. 7.2.2)
         if room.doors_count is not None and room.doors_count < 2:
             needs_two = (
                 (room.occupancy is not None and room.occupancy > 50)
@@ -326,7 +425,7 @@ class FireCodeCheckerAgent:
                     )
                 )
 
-        # 6б. Перевірка кількості людей в приміщенні (питома площа на 1 особу при евакуації)
+        # 6б. Кількість людей в приміщенні / щільність (ДБН В.1.1-7:2016 п. 7.2.1)
         if room.occupancy is not None and room.occupancy > 0:
             area_per_person = room.area_sqm / room.occupancy
             if area_per_person < 1.5:
@@ -345,7 +444,7 @@ class FireCodeCheckerAgent:
                     )
                 )
 
-        # 7. Висота стелі
+        # 7. Висота стелі (ДБН В.1.1-7:2016 п. 7.3.1)
         if room.height_m is not None and room.height_m < 2.0:
             dbn_code, src_url = find_rule(
                 "7.3.1",
@@ -362,6 +461,79 @@ class FireCodeCheckerAgent:
                 )
             )
 
+        # 8. Наявність системи пожежної сигналізації СПС (ДБН В.2.5-56:2014 п. 5.1)
+        if room.sps_installed is False and (cat_upper in {"А", "Б", "В"} or cat_upper is None):
+            dbn_code, src_url = find_rule(
+                "5.1",
+                "ДБН В.2.5-56:2014 п. 5.1 (Таблиця А.1 — СПС)",
+                "https://e-construction.gov.ua/dbn/v.2.5-56-2014#p5.1",
+            )
+            defects.append(
+                DefectItem(
+                    parameter="Система пожежної сигналізації (СПС)",
+                    actual_value="відсутня",
+                    required_value="обов'язкове обладнання СПС",
+                    dbn_code=dbn_code,
+                    source_url=src_url,
+                )
+            )
+
+        # 9. Наявність системи автоматичного пожежогасіння АСПГ (ДБН В.2.5-56:2014 п. 6.1)
+        if room.aspg_installed is False:
+            needs_aspg = (
+                (cat_upper in {"А", "Б"} and room.area_sqm >= 300)
+                or (cat_upper == "В" and room.area_sqm >= 1000)
+            )
+            if needs_aspg:
+                dbn_code, src_url = find_rule(
+                    "6.1",
+                    "ДБН В.2.5-56:2014 п. 6.1 (Таблиця А.1 — АСПГ)",
+                    "https://e-construction.gov.ua/dbn/v.2.5-56-2014#p6.1",
+                )
+                defects.append(
+                    DefectItem(
+                        parameter="Автоматична система пожежогасіння (АСПГ)",
+                        actual_value="відсутня",
+                        required_value="обов'язкове встановлення АСПГ для даної площі та категорії",
+                        dbn_code=dbn_code,
+                        source_url=src_url,
+                    )
+                )
+
+        # 10. Протипожежна відстань між будинками (ДБН Б.2.2-12:2019 п. 15.2.2)
+        if room.fire_distance_m is not None and room.fire_distance_m < 6.0:
+            dbn_code, src_url = find_rule(
+                "15.2.2",
+                "ДБН Б.2.2-12:2019 п. 15.2.2 (Таблиця 15.2)",
+                "https://e-construction.gov.ua/dbn/b.2.2-12-2019#p15.2.2",
+            )
+            defects.append(
+                DefectItem(
+                    parameter="Протипожежна відстань (розрив)",
+                    actual_value=f"{room.fire_distance_m:g} м",
+                    required_value="не менше 6,0 м (для будинків І–ІІ ступенів вогнестійкості)",
+                    dbn_code=dbn_code,
+                    source_url=src_url,
+                )
+            )
+
+        # 11. Ширина пожежного проїзду (ДБН Б.2.2-12:2019 п. 15.3.1)
+        if room.fire_road_width_m is not None and room.fire_road_width_m < 3.5:
+            dbn_code, src_url = find_rule(
+                "15.3.1",
+                "ДБН Б.2.2-12:2019 п. 15.3.1",
+                "https://online.budstandart.com/ua/catalog/doc-page.html?id_doc=83512#p15.3.1",
+            )
+            defects.append(
+                DefectItem(
+                    parameter="Ширина пожежного проїзду",
+                    actual_value=f"{room.fire_road_width_m:g} м",
+                    required_value="не менше 3,5 м",
+                    dbn_code=dbn_code,
+                    source_url=src_url,
+                )
+            )
+
         if not verified_sources:
             verified_sources = ["https://e-construction.gov.ua/dbn/v.1.1-7-2016"]
 
@@ -372,7 +544,7 @@ class FireCodeCheckerAgent:
                 for d in defects
             )
         else:
-            summary_text = "Усі перевірені характеристики відповідають вимогам ДБН В.1.1-7:2016."
+            summary_text = "Усі перевірені характеристики відповідають вимогам ДБН."
 
         report = FireSafetyReportOutput(
             room_name=room.room_name,
@@ -381,6 +553,7 @@ class FireCodeCheckerAgent:
             summary_text=summary_text,
             defects=defects,
             verified_sources=verified_sources,
+            user_name=user_name,
         )
         return report, 480, 145
 
@@ -389,10 +562,11 @@ class FireCodeCheckerAgent:
         chat_id: int,
         message_text: str,
         print_trace: bool = False,
+        use_memory: bool = True,
     ) -> Dict[str, Any]:
         """
         Виконує повний ReAct-цикл перевірки приміщення за Telegram-повідомленням.
-        Якщо print_trace=True, у реальному часі виводить у консоль виключно ReAct Trace.
+        Якщо use_memory=True, запам'ятовує ім'я користувача та зливає параметри з попередніми повідомленнями сесії.
         """
         trace_lines: List[str] = []
         iterations = 0
@@ -415,17 +589,43 @@ class FireCodeCheckerAgent:
                 flush=True,
             )
 
+        # Завантаження пам'яті сесії користувача
+        session = get_user_session(chat_id, db_path=self.db_path) if use_memory else {"user_name": None, "room_context": {}}
+        detected_name = self.extract_user_name(message_text)
+        active_user_name = detected_name or session.get("user_name")
+        existing_room_ctx = session.get("room_context") or {}
+
+        if use_memory:
+            add_chat_message(chat_id, "user", message_text, db_path=self.db_path)
+            if detected_name:
+                upsert_user_session(chat_id, user_name=detected_name, db_path=self.db_path)
+
+        mem_note = (
+            f" (Користувач у пам'яті: {active_user_name}, збережених полів об'єкта: {len(existing_room_ctx)})"
+            if (active_user_name or existing_room_ctx)
+            else ""
+        )
         _emit(
-            f'Thought: Отримано вхідне Telegram-повідомлення (chat_id: {chat_id}):\n"{message_text}"\n'
+            f'Thought: Отримано вхідне Telegram-повідомлення (chat_id: {chat_id}){mem_note}:\n"{message_text}"\n'
             f"Парсю вхідні дані через BuildingRoomInput (Pydantic) за допомогою {MODEL_EXTRACTOR}."
         )
 
-        # Крок 1: Вхідна Pydantic-валідація (Контроль РИЗИКУ 1)
+        # Крок 1: Вхідна Pydantic-валідація з підстановкою контексту пам'яті
         try:
-            room_input, tp, tc = self.extract_room_input(message_text)
+            room_input, tp, tc = self.extract_room_input(
+                message_text,
+                existing_context=existing_room_ctx if use_memory else None,
+            )
             tokens_prompt_total += tp
             tokens_completion_total += tc
             _emit(f"Validation: {room_input!r} -> VALID.\n")
+            if use_memory:
+                upsert_user_session(
+                    chat_id,
+                    user_name=active_user_name,
+                    room_context=room_input.model_dump(),
+                    db_path=self.db_path,
+                )
         except (ValidationError, ValueError) as exc:
             _emit(f"Validation Error: {exc}\n")
             return {
@@ -435,16 +635,15 @@ class FireCodeCheckerAgent:
                 "react_trace": "\n".join(trace_lines),
             }
 
-        # Крок 2: Динамічний ReAct-пошук норм ДБН (Модель: openai/gpt-4o-mini)
+        # Крок 2: Динамічний ReAct-пошук норм у мультидокументному RAG
         retrieved_rules: List[Dict[str, str]] = []
 
-        # Пошук норм евакуаційної відстані (з демонстрацією ReAct-перефразування при порожньому результаті)
         if room_input.evac_distance_m is not None and iterations < MAX_ITERATIONS:
             iterations += 1
             cat_query = room_input.category or "В"
             q1 = f"ДБН В.1.1-7:2016 макс відстань евакуаційного шляху категорія {cat_query}"
             _emit(
-                f"Thought: Шукаю нормативні вимоги евакуаційної відстані для категорії {cat_query} у відкритих джерелах.\n"
+                f"Thought: Шукаю нормативні вимоги евакуаційної відстані для категорії {cat_query} у відкритих джерелах (RAG).\n"
                 f'Action: search_fire_code_web(query="{q1}")'
             )
             obs1 = search_fire_code_web(query=q1)
@@ -463,7 +662,6 @@ class FireCodeCheckerAgent:
                 retrieved_rules.extend(obs2)
                 tokens_prompt_total += 200
 
-        # Пошук норм оздоблення стін
         if room_input.wall_finish is not None and iterations < MAX_ITERATIONS:
             iterations += 1
             q_wall = "ДБН В.1.1-7:2016 оздоблення стін шляхів евакуації"
@@ -476,7 +674,6 @@ class FireCodeCheckerAgent:
             retrieved_rules.extend(obs_wall)
             tokens_prompt_total += 180
 
-        # Пошук норм щодо дверей, виходів, висоти приміщення та кількості людей (якщо присутні у вхідних даних)
         if any(
             v is not None
             for v in (
@@ -499,8 +696,33 @@ class FireCodeCheckerAgent:
             retrieved_rules.extend(obs_doors)
             tokens_prompt_total += 180
 
-        # Крок 3: Аналітична перевірка обмежень та генерація FireSafetyReportOutput (Модель: deepseek-v4-flash-0731)
-        report, tp_eval, tc_eval = self.evaluate_compliance(room_input, retrieved_rules)
+        # Пошук норм СПЗ (ДБН В.2.5-56:2014) та генплану (ДБН Б.2.2-12:2019), якщо передані відповідні поля
+        if any(
+            v is not None
+            for v in (
+                room_input.sps_installed,
+                room_input.aspg_installed,
+                room_input.fire_distance_m,
+                room_input.fire_road_width_m,
+            )
+        ) and iterations < MAX_ITERATIONS:
+            iterations += 1
+            q_extra = "ДБН В.2.5-56:2014 пожежна сигналізація спс автоматичне пожежогасіння аспг протипожежні відстані пожежний проїзд"
+            _emit(
+                "Thought: Шукаю нормативні вимоги ДБН В.2.5-56:2014 (СПЗ) та ДБН Б.2.2-12:2019 (протипожежні відстані і проїзди) через RAG.\n"
+                f'Action: search_fire_code_web(query="{q_extra}")'
+            )
+            obs_extra = search_fire_code_web(query=q_extra)
+            _emit(f"Observation: {json.dumps(obs_extra, ensure_ascii=False, indent=2)}\n")
+            retrieved_rules.extend(obs_extra)
+            tokens_prompt_total += 180
+
+        # Крок 3: Аналітична перевірка обмежень та генерація FireSafetyReportOutput
+        report, tp_eval, tc_eval = self.evaluate_compliance(
+            room_input,
+            retrieved_rules,
+            user_name=active_user_name,
+        )
         tokens_prompt_total += tp_eval
         tokens_completion_total += tc_eval
         estimated_cost_usd = round(
@@ -528,12 +750,16 @@ class FireCodeCheckerAgent:
             f'Observation: {{"status": "{tg_result["status"]}", "message_id": {tg_result.get("message_id")}}}\n'
         )
 
+        formatted_msg = tg_result.get("formatted_message", report.format_telegram_message())
+        if use_memory:
+            add_chat_message(chat_id, "assistant", formatted_msg, db_path=self.db_path)
+
         # Крок 5: Логування у SQLite (inspection_logs)
         iterations += 1
         _emit("Thought: Логую результат перевірки, кількість токенів та вартість у SQLite.")
         log_res = log_inspection_result(
             chat_id=chat_id,
-            room_name=room.room_name if (room := room_input) else report.room_name,
+            room_name=room_input.room_name,
             status=report.status,
             defects_count=report.defects_count,
             summary=report.summary_text,
@@ -560,10 +786,12 @@ class FireCodeCheckerAgent:
 
         return {
             "success": True,
+            "mode": "INSPECTION",
+            "user_name": active_user_name,
             "input_model": room_input.model_dump(),
             "report": report_payload,
             "delivered_via_api": tg_result.get("delivered_via_api", False),
-            "formatted_telegram_message": tg_result.get("formatted_message", report.format_telegram_message()),
+            "formatted_telegram_message": formatted_msg,
             "db_log": log_res,
             "metrics": {
                 "iterations": iterations,
@@ -575,3 +803,160 @@ class FireCodeCheckerAgent:
             "react_trace": "\n".join(trace_lines),
         }
 
+    def handle_conversation(
+        self,
+        chat_id: int,
+        message_text: str,
+        telegram_first_name: Optional[str] = None,
+        print_trace: bool = False,
+    ) -> Dict[str, Any]:
+        """
+        Інтелектуальний маршрутизатор діалогу з пам'яттю користувача та мультидокументним RAG:
+        1. Розпізнає та запам'ятовує Ім'я користувача.
+        2. Якщо повідомлення містить параметри приміщення (нові або уточнення до збереженого об'єкта) — запускає ReAct-аудит.
+        3. Якщо повідомлення є питанням по нормах ДБН — виконує RAG-пошук по 5 документах ДБН і надає консультацію.
+        4. Якщо повідомлення є привітанням, знайомством або запитом до пам'яті («Як мене звати?», «Що ми перевіряємо?») — відповідає в діалозі.
+        """
+        session = get_user_session(chat_id, db_path=self.db_path)
+        detected_name = self.extract_user_name(message_text)
+        user_name = detected_name or session.get("user_name") or telegram_first_name
+        if user_name and user_name != session.get("user_name"):
+            upsert_user_session(chat_id, user_name=user_name, db_path=self.db_path)
+
+        partial_fields = self.extract_partial_room_fields(message_text)
+        saved_ctx = session.get("room_context") or {}
+
+        # Перевіряємо, чи є в повідомленні технічні параметри приміщення для аудиту
+        tech_keys = {
+            "area_sqm", "category", "height_m", "occupancy", "doors_count",
+            "door_height_m", "door_width_m", "door_opening", "wall_finish",
+            "evac_distance_m", "sps_installed", "aspg_installed",
+            "fire_distance_m", "fire_road_width_m",
+        }
+        has_tech_params = any(k in partial_fields for k in tech_keys)
+        is_explicit_check = bool(re.search(r"перевірити\s+приміщення", message_text, flags=re.IGNORECASE))
+
+        if has_tech_params or is_explicit_check:
+            return self.run_react_inspection(
+                chat_id=chat_id,
+                message_text=message_text,
+                print_trace=print_trace,
+                use_memory=True,
+            )
+
+        # Інакше — це діалогове повідомлення або консультаційний RAG-запит по ДБН
+        add_chat_message(chat_id, "user", message_text, db_path=self.db_path)
+        greeting_name = f", {user_name}" if user_name else ""
+        lower_msg = message_text.lower()
+
+        # Перевірка, чи користувач запитує про збережену пам'ять / своє ім'я / поточний об'єкт
+        is_memory_query = any(
+            phrase in lower_msg
+            for phrase in ["як мене звати", "хто я", "що ти пам'ятаєш", "яке приміщення", "мій об'єкт", "нагадай"]
+        )
+        is_only_greeting_or_intro = bool(detected_name) or any(
+            lower_msg.strip().startswith(g) for g in ["привіт", "вітаю", "добрий день", "доброго дня", "хей"]
+        )
+
+        # Шукаємо релевантні норми у мультидокументному RAG, якщо є питання по ДБН
+        rag_hits = search_fire_code_web(message_text)
+        is_dbn_question = any(
+            kw in lower_msg
+            for kw in [
+                "дбн", "норм", "вимог", "спс", "аспг", "сигналізац", "пожежогасін",
+                "оповіщен", "димовидален", "проїзд", "відстан", "розрив", "житлов",
+                "громадськ", "коридор", "сходов", "дверей", "висота", "ширина", "скількох", "яка ", "які ",
+            ]
+        )
+
+        if print_trace:
+            header_bar = f"{Style.BOLD}{Style.BLUE}{'═' * 95}{Style.RESET}"
+            print(
+                f"\n{header_bar}\n"
+                f"{Style.BG_BLUE} 💬 REACT RAG & DIALOGUE TRACE {Style.RESET} "
+                f"{Style.BOLD}{Style.WHITE}chat_id={chat_id} (user={user_name}){Style.RESET}\n"
+                f"{header_bar}",
+                flush=True,
+            )
+            print(
+                colorize_react_block(
+                    f'Thought: Діалогове повідомлення від користувача {user_name or "Невідомий"}: "{message_text}"'
+                ),
+                flush=True,
+            )
+
+        if is_dbn_question and rag_hits:
+            if print_trace:
+                print(
+                    colorize_react_block(
+                        f'Action: search_fire_code_web(query="{message_text}")\n'
+                        f"Observation: {json.dumps(rag_hits[:3], ensure_ascii=False, indent=2)}"
+                    ),
+                    flush=True,
+                )
+            lines = [f"📚 **Консультація за базою нормативних документів ДБН{greeting_name}:**\n"]
+            for idx, hit in enumerate(rag_hits[:3], start=1):
+                lines.append(
+                    f"{idx}. **{hit['dbn_code']}**:\n"
+                    f"   _{hit['rule_text']}_\n"
+                    f"   🔗 Джерело: [{hit['dbn_code']}]({hit['source_url']})"
+                )
+            if saved_ctx.get("room_name"):
+                lines.append(
+                    f"\n💡 _Пам'ятаю, що ми працюємо над об'єктом «{saved_ctx['room_name']}» "
+                    f"(площа {saved_ctx.get('area_sqm')} м²). Можете надіслати нові параметри для його перерахунку!_"
+                )
+            reply_text = "\n".join(lines)
+        elif is_memory_query or is_only_greeting_or_intro:
+            ctx_summary = "поки що не задано жодного приміщення для перевірки."
+            if saved_ctx.get("room_name"):
+                parts = [f"назва — **{saved_ctx['room_name']}**"]
+                if saved_ctx.get("area_sqm"):
+                    parts.append(f"площа — **{saved_ctx['area_sqm']} м²**")
+                if saved_ctx.get("category"):
+                    parts.append(f"категорія — **{saved_ctx['category']}**")
+                if saved_ctx.get("occupancy") is not None:
+                    parts.append(f"кількість людей — **{saved_ctx['occupancy']} осіб**")
+                if saved_ctx.get("evac_distance_m") is not None:
+                    parts.append(f"відстань евакуації — **{saved_ctx['evac_distance_m']} м**")
+                if saved_ctx.get("wall_finish"):
+                    parts.append(f"оздоблення — **{saved_ctx['wall_finish']}**")
+                ctx_summary = "поточний об'єкт у пам'яті: " + ", ".join(parts) + "."
+
+            name_line = (
+                f"Приємно спілкуватися, **{user_name}**! Я запам'ятав ваше ім'я."
+                if user_name
+                else "Вітаю! Як я можу до вас звертатися? (Напишіть, наприклад: *«Мене звати Ігор»*)."
+            )
+            reply_text = (
+                f"👋 {name_line}\n\n"
+                f"🧠 **Стан пам'яті нашої розмови:** {ctx_summary}\n\n"
+                f"Ви можете:\n"
+                f"• Надіслати параметри нового приміщення або змінити окремий параметр поточного (наприклад: _«А якщо зменшити відстань до 20м і додати 45 людей?»_)\n"
+                f"• Задати питання по нормах (**ДБН В.1.1-7:2016**, **ДБН В.2.5-56:2014**, **ДБН В.2.2-9:2018**, **ДБН В.2.2-15:2019**, **ДБН Б.2.2-12:2019**)"
+            )
+        else:
+            reply_text = (
+                f"Я уважно слухаю вас{greeting_name}! 😊\n"
+                + (
+                    f"Зараз у пам'яті збережено ваш об'єкт **«{saved_ctx['room_name']}»** (площа {saved_ctx.get('area_sqm')} м²). "
+                    f"Напишіть, які параметри змінити (наприклад, _«відстань до виходу 20м, 40 людей»_), "
+                    if saved_ctx.get("room_name")
+                    else "Надішліть опис приміщення (назву та площу) для протипожежного аудиту "
+                )
+                + "або запитайте будь-яке правило з ДБН В.1.1-7:2016, ДБН В.2.5-56:2014 (СПС/АСПГ), ДБН В.2.2-9:2018, ДБН В.2.2-15:2019 чи ДБН Б.2.2-12:2019."
+            )
+
+        if print_trace:
+            print(colorize_react_block(f"Final Answer: {reply_text}"), flush=True)
+
+        add_chat_message(chat_id, "assistant", reply_text, db_path=self.db_path)
+        return {
+            "success": True,
+            "mode": "CONVERSATION",
+            "user_name": user_name,
+            "room_context": saved_ctx,
+            "delivered_via_api": False,
+            "formatted_telegram_message": reply_text,
+            "react_trace": f"Thought: Dialogue/RAG response for {user_name}\nFinal Answer: {reply_text}",
+        }

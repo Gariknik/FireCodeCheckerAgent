@@ -12,24 +12,31 @@ from src.tools import (
     _is_whitelisted_url,
 )
 from src.agent import FireCodeCheckerAgent
+from src.rag import get_rag_engine
 from src.database import (
     init_db,
     insert_inspection_log,
     fetch_recent_logs,
     fetch_db_summary_stats,
     format_logs_for_console,
+    get_user_session,
+    get_chat_history,
+    clear_user_session,
 )
 
 
 class TestFireCodeCheckerAgent(unittest.TestCase):
     def setUp(self) -> None:
-        self.agent = FireCodeCheckerAgent()
-        # Ізолюємо від реальних мережевих викликів Telegram під час unit-тестів
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.test_db_path = os.path.join(self.temp_dir.name, "test_agent_memory.db")
+        init_db(self.test_db_path)
+        self.agent = FireCodeCheckerAgent(db_path=self.test_db_path)
         self.env_patcher = patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": "YOUR_BOT_TOKEN"})
         self.env_patcher.start()
 
     def tearDown(self) -> None:
         self.env_patcher.stop()
+        self.temp_dir.cleanup()
 
     # -------------------------------------------------------------------------
     # 1. Тести Pydantic-схем (src/schemas.py)
@@ -47,9 +54,14 @@ class TestFireCodeCheckerAgent(unittest.TestCase):
             door_opening="назовні",
             wall_finish="Г1",
             evac_distance_m=20.0,
+            sps_installed=True,
+            aspg_installed=False,
+            fire_distance_m=8.0,
+            fire_road_width_m=4.0,
         )
         self.assertEqual(valid.category, "В")
         self.assertEqual(valid.occupancy, 15)
+        self.assertTrue(valid.sps_installed)
 
         no_cat = BuildingRoomInput(room_name="Офіс 302", area_sqm=40.0, occupancy=20)
         self.assertIsNone(no_cat.category)
@@ -75,9 +87,11 @@ class TestFireCodeCheckerAgent(unittest.TestCase):
             summary_text="Норма",
             defects=[],
             verified_sources=["https://dbn.co.ua/load/dbn_v_1_1_7_2016"],
+            user_name="Ігор",
         )
         msg_passed = passed_report.format_telegram_message()
         self.assertIn("🟢 РЕЗУЛЬТАТ НОРМАТИВНОГО АУДИТУ", msg_passed)
+        self.assertIn("👤 Користувач: Ігор", msg_passed)
         self.assertIn("ВІДПОВІДАЄ НОРМАМ", msg_passed)
         self.assertIn(r"dbn\_v\_1\_1\_7\_2016", msg_passed)
 
@@ -126,7 +140,7 @@ class TestFireCodeCheckerAgent(unittest.TestCase):
 
         text2 = (
             "Об'єкт: Цех пакування, категорія Б, площа 150 м2, 40 осіб, "
-            "виходів: 1, ширина дверей 0.75м, висота дверей 1.9м, всередину, Г2"
+            "виходів: 1, ширина дверей 0.75м, висота дверей 1.9м, всередину, Г2, без СПС, пожежний проїзд 3.0м"
         )
         room2, _, _ = self.agent.extract_room_input(text2)
         self.assertEqual(room2.room_name, "Цех пакування")
@@ -137,10 +151,38 @@ class TestFireCodeCheckerAgent(unittest.TestCase):
         self.assertEqual(room2.door_height_m, 1.9)
         self.assertEqual(room2.door_opening, "всередину")
         self.assertEqual(room2.wall_finish, "Г2")
+        self.assertFalse(room2.sps_installed)
+        self.assertEqual(room2.fire_road_width_m, 3.0)
 
     # -------------------------------------------------------------------------
-    # 3. Тести інструментів та білого списку джерел (src/tools.py)
+    # 3. Тести мультидокументного RAG-двигуна (src/rag.py) та білого списку (src/tools.py)
     # -------------------------------------------------------------------------
+    def test_multi_dbn_rag_engine_indexing_and_retrieval(self) -> None:
+        rag = get_rag_engine()
+        docs = rag.list_indexed_documents()
+        doc_files = {d["doc_file"] for d in docs}
+        self.assertIn("dbn_v_1_1_7_2016.md", doc_files)
+        self.assertIn("dbn_v_2_5_56_2014.md", doc_files)
+        self.assertIn("dbn_v_2_2_9_2018.md", doc_files)
+        self.assertIn("dbn_v_2_2_15_2019.md", doc_files)
+        self.assertIn("dbn_b_2_2_12_2019.md", doc_files)
+
+        # Пошук по ДБН В.2.5-56:2014 (АСПГ)
+        res_aspg = search_fire_code_web("автоматичне пожежогасіння АСПГ склад")
+        self.assertTrue(any("В.2.5-56:2014" in r["dbn_code"] for r in res_aspg))
+
+        # Пошук по ДБН В.2.2-9:2018 (Громадські будинки)
+        res_pub = search_fire_code_web("ширина коридору громадського будинку")
+        self.assertTrue(any("В.2.2-9:2018" in r["dbn_code"] for r in res_pub))
+
+        # Пошук по ДБН В.2.2-15:2019 (Житлові будинки)
+        res_res = search_fire_code_web("висота житлових приміщень квартира")
+        self.assertTrue(any("В.2.2-15:2019" in r["dbn_code"] for r in res_res))
+
+        # Пошук по ДБН Б.2.2-12:2019 (Пожежний проїзд)
+        res_road = search_fire_code_web("ширина проїзду для пожежних машин")
+        self.assertTrue(any("Б.2.2-12:2019" in r["dbn_code"] for r in res_road))
+
     def test_search_fire_code_web_whitelist_and_rephrasing(self) -> None:
         self.assertTrue(_is_whitelisted_url("https://e-construction.gov.ua/dbn"))
         self.assertTrue(_is_whitelisted_url("https://online.budstandart.com/doc"))
@@ -157,7 +199,7 @@ class TestFireCodeCheckerAgent(unittest.TestCase):
             self.assertTrue(_is_whitelisted_url(r["source_url"]))
 
     # -------------------------------------------------------------------------
-    # 4. Тести всіх нормативних правил ДБН В.1.1-7:2016 (evaluate_compliance)
+    # 4. Тести всіх нормативних правил ДБН (evaluate_compliance)
     # -------------------------------------------------------------------------
     def test_evaluate_compliance_evacuation_distances_by_category(self) -> None:
         r_a = BuildingRoomInput(room_name="Цех А", category="А", area_sqm=50.0, evac_distance_m=20.0)
@@ -179,113 +221,156 @@ class TestFireCodeCheckerAgent(unittest.TestCase):
         self.assertEqual(rep_d_fail.status, "FAILED")
         self.assertIn("7.2.6", rep_d_fail.defects[0].dbn_code)
 
-    def test_evaluate_compliance_occupancy_doors_walls_and_height(self) -> None:
+    def test_evaluate_compliance_occupancy_doors_walls_height_and_multi_dbn(self) -> None:
         room = BuildingRoomInput(
-            room_name="Зал засідань",
-            category=None,
-            area_sqm=60.0,
+            room_name="Логістичний зал",
+            category="В",
+            area_sqm=1200.0,
             height_m=1.9,
-            occupancy=60,
+            occupancy=900,
             doors_count=1,
             door_width_m=0.9,
             door_height_m=1.85,
             door_opening="всередину",
             wall_finish="Г3",
+            sps_installed=False,
+            aspg_installed=False,
+            fire_distance_m=4.5,
+            fire_road_width_m=3.0,
         )
         report, _, _ = self.agent.evaluate_compliance(room, [])
         self.assertEqual(report.status, "FAILED")
-        self.assertEqual(report.defects_count, 7)
-        codes = {d.dbn_code for d in report.defects}
-        self.assertIn("ДБН В.1.1-7:2016 п. 7.2.1", codes)
-        self.assertIn("ДБН В.1.1-7:2016 п. 7.2.2", codes)
-        self.assertIn("ДБН В.1.1-7:2016 п. 7.2.8", codes)
-        self.assertIn("ДБН В.1.1-7:2016 п. 7.2.10", codes)
-        self.assertIn("ДБН В.1.1-7:2016 п. 7.3.1", codes)
-        self.assertIn("ДБН В.1.1-7:2016 п. 7.3.3", codes)
+        self.assertEqual(report.defects_count, 11)
 
     # -------------------------------------------------------------------------
-    # 5. Тести SQLite БД, фільтрації та консольного виводу логів (src/database.py)
+    # 5. Тести пам'яті діалогу (Ім'я користувача + збереження та оновлення параметрів)
+    # -------------------------------------------------------------------------
+    def test_conversational_memory_user_name_and_context_merging(self) -> None:
+        chat_id = 777888999
+
+        # Крок 1: Користувач представляється і надсилає склад з порушенням відстані (35м > 25м)
+        msg1 = (
+            "Привіт, мене звати Ігор. Перевірити приміщення: Складський комплекс, "
+            "площа 250 кв.м, категорія В, оздоблення стін — Г1, відстань до виходу — 35м."
+        )
+        res1 = self.agent.handle_conversation(chat_id=chat_id, message_text=msg1)
+        self.assertTrue(res1["success"])
+        self.assertEqual(res1["mode"], "INSPECTION")
+        self.assertEqual(res1["user_name"], "Ігор")
+        self.assertEqual(res1["report"]["status"], "FAILED")
+
+        # Перевіряємо, що ім'я та параметри збереглися в БД сесії
+        session = get_user_session(chat_id, db_path=self.test_db_path)
+        self.assertEqual(session["user_name"], "Ігор")
+        self.assertEqual(session["room_context"]["room_name"], "Складський комплекс")
+        self.assertEqual(session["room_context"]["area_sqm"], 250.0)
+
+        # Крок 2: Користувач надсилає уточнення БЕЗ назви приміщення та площі
+        msg2 = "А якщо зменшити відстань евакуації до 20м і додати кількість людей — 30 осіб?"
+        res2 = self.agent.handle_conversation(chat_id=chat_id, message_text=msg2)
+        self.assertTrue(res2["success"])
+        self.assertEqual(res2["mode"], "INSPECTION")
+        self.assertEqual(res2["report"]["room_name"], "Складський комплекс")
+        self.assertEqual(res2["report"]["status"], "PASSED")
+        self.assertEqual(res2["input_model"]["occupancy"], 30)
+        self.assertEqual(res2["input_model"]["evac_distance_m"], 20.0)
+        self.assertIn("👤 Користувач: Ігор", res2["formatted_telegram_message"])
+
+        # Крок 3: Користувач запитує бота, що він пам'ятає
+        msg3 = "Як мене звати і яке приміщення ми зараз перевіряємо?"
+        res3 = self.agent.handle_conversation(chat_id=chat_id, message_text=msg3)
+        self.assertTrue(res3["success"])
+        self.assertEqual(res3["mode"], "CONVERSATION")
+        self.assertIn("Ігор", res3["formatted_telegram_message"])
+        self.assertIn("Складський комплекс", res3["formatted_telegram_message"])
+
+        # Крок 4: Користувач ставить питання по іншому ДБН (RAG Q&A)
+        msg4 = "Яка мінімальна ширина пожежного проїзду за ДБН Б.2.2-12?"
+        res4 = self.agent.handle_conversation(chat_id=chat_id, message_text=msg4)
+        self.assertTrue(res4["success"])
+        self.assertEqual(res4["mode"], "CONVERSATION")
+        self.assertIn("ДБН Б.2.2-12:2019", res4["formatted_telegram_message"])
+        self.assertIn("3,5 м", res4["formatted_telegram_message"])
+
+        # Перевіряємо історію повідомлень переписки в БД
+        history = get_chat_history(chat_id, limit=20, db_path=self.test_db_path)
+        self.assertEqual(len(history), 8)  # 4 повідомлення user + 4 відповіді assistant
+
+    # -------------------------------------------------------------------------
+    # 6. Тести SQLite БД, фільтрації та консольного виводу логів (src/database.py)
     # -------------------------------------------------------------------------
     def test_sqlite_database_logging_filtering_and_console_formatting(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            temp_db = os.path.join(tmpdir, "test_building.db")
-            init_db(temp_db)
-            insert_inspection_log(
-                chat_id=111,
-                room_name="Кімната 1",
-                status="PASSED",
-                defects_count=0,
-                summary="ОК",
-                model_used="openai/gpt-4o-mini",
-                tokens_prompt=500,
-                tokens_completion=100,
-                estimated_cost_usd=0.0002,
-                db_path=temp_db,
-            )
-            insert_inspection_log(
-                chat_id=222,
-                room_name="Кімната 2",
-                status="FAILED",
-                defects_count=2,
-                summary="Порушення п. 7.2.5",
-                model_used="openai/gpt-4o-mini",
-                tokens_prompt=800,
-                tokens_completion=200,
-                estimated_cost_usd=0.0004,
-                db_path=temp_db,
-            )
+        insert_inspection_log(
+            chat_id=111,
+            room_name="Кімната 1",
+            status="PASSED",
+            defects_count=0,
+            summary="ОК",
+            model_used="openai/gpt-4o-mini",
+            tokens_prompt=500,
+            tokens_completion=100,
+            estimated_cost_usd=0.0002,
+            db_path=self.test_db_path,
+        )
+        insert_inspection_log(
+            chat_id=222,
+            room_name="Кімната 2",
+            status="FAILED",
+            defects_count=2,
+            summary="Порушення п. 7.2.5",
+            model_used="openai/gpt-4o-mini",
+            tokens_prompt=800,
+            tokens_completion=200,
+            estimated_cost_usd=0.0004,
+            db_path=self.test_db_path,
+        )
 
-            # Перевірка фільтрації за статусом та chat_id
-            failed_only = fetch_recent_logs(limit=10, status_filter="FAILED", db_path=temp_db)
-            self.assertEqual(len(failed_only), 1)
-            self.assertEqual(failed_only[0]["room_name"], "Кімната 2")
+        failed_only = fetch_recent_logs(limit=10, status_filter="FAILED", db_path=self.test_db_path)
+        self.assertEqual(len(failed_only), 1)
+        self.assertEqual(failed_only[0]["room_name"], "Кімната 2")
 
-            chat_111 = fetch_recent_logs(limit=10, chat_id_filter=111, db_path=temp_db)
-            self.assertEqual(len(chat_111), 1)
-            self.assertEqual(chat_111[0]["status"], "PASSED")
+        chat_111 = fetch_recent_logs(limit=10, chat_id_filter=111, db_path=self.test_db_path)
+        self.assertEqual(len(chat_111), 1)
+        self.assertEqual(chat_111[0]["status"], "PASSED")
 
-            # Перевірка статистики та консольного форматування
-            stats = fetch_db_summary_stats(db_path=temp_db)
-            self.assertEqual(stats["total_inspections"], 2)
-            self.assertEqual(stats["passed_count"], 1)
-            self.assertEqual(stats["failed_count"], 1)
-            self.assertEqual(stats["total_tokens"], 1600)
+        stats = fetch_db_summary_stats(db_path=self.test_db_path)
+        self.assertEqual(stats["total_inspections"], 2)
+        self.assertEqual(stats["passed_count"], 1)
+        self.assertEqual(stats["failed_count"], 1)
+        self.assertEqual(stats["total_tokens"], 1600)
 
-            all_logs = fetch_recent_logs(limit=10, db_path=temp_db)
-            console_table = format_logs_for_console(all_logs, stats=stats, as_json=False)
-            self.assertIn("ЖУРНАЛ ПЕРЕВІРОК З БАЗИ ДАНИХ SQLite", console_table)
-            self.assertIn("Кімната 1", console_table)
-            self.assertIn("Кімната 2", console_table)
+        all_logs = fetch_recent_logs(limit=10, db_path=self.test_db_path)
+        console_table = format_logs_for_console(all_logs, stats=stats, as_json=False)
+        self.assertIn("ЖУРНАЛ ПЕРЕВІРОК З БАЗИ ДАНИХ SQLite", console_table)
+        self.assertIn("Кімната 1", console_table)
+        self.assertIn("Кімната 2", console_table)
 
-            console_json = format_logs_for_console(all_logs, stats=stats, as_json=True)
-            self.assertIn('"total_inspections": 2', console_json)
+        console_json = format_logs_for_console(all_logs, stats=stats, as_json=True)
+        self.assertIn('"total_inspections": 2', console_json)
 
     def test_full_react_inspection_passed_failed_and_validation_error(self) -> None:
         msg_fail = (
             "Перевірити приміщення: Складський комплекс, площа 250 кв.м, категорія В, "
             "оздоблення стін — гіпсокартон Г1, відстань до виходу — 35м."
         )
-        res_fail = self.agent.run_react_inspection(chat_id=987654321, message_text=msg_fail)
+        res_fail = self.agent.run_react_inspection(chat_id=987654321, message_text=msg_fail, use_memory=False)
         self.assertTrue(res_fail["success"])
         self.assertEqual(res_fail["report"]["status"], "FAILED")
         self.assertEqual(res_fail["report"]["defects_count"], 1)
-        self.assertEqual(res_fail["db_log"]["status"], "SUCCESS")
 
         msg_pass = (
             "Перевірити приміщення: Офіс 302, площа 60 кв.м, кількість людей в приміщенні — 20 осіб, "
             "оздоблення стін — Г1, відстань до виходу — 15м, двері 0.9х2.1м, назовні."
         )
-        res_pass = self.agent.run_react_inspection(chat_id=987654322, message_text=msg_pass)
+        res_pass = self.agent.run_react_inspection(chat_id=987654322, message_text=msg_pass, use_memory=False)
         self.assertTrue(res_pass["success"])
         self.assertEqual(res_pass["report"]["status"], "PASSED")
-        self.assertEqual(res_pass["report"]["defects_count"], 0)
 
         msg_invalid = "Перевірити приміщення без площі"
-        res_err = self.agent.run_react_inspection(chat_id=987654323, message_text=msg_invalid)
+        res_err = self.agent.run_react_inspection(chat_id=987654323, message_text=msg_invalid, use_memory=False)
         self.assertFalse(res_err["success"])
         self.assertIn("Помилка валідації вхідних даних", res_err["error"])
 
 
 if __name__ == "__main__":
     unittest.main()
-

@@ -27,13 +27,170 @@ CREATE TABLE IF NOT EXISTS inspection_logs (
 );
 """
 
+CREATE_USER_SESSIONS_SQL = """
+CREATE TABLE IF NOT EXISTS user_sessions (
+    chat_id INTEGER PRIMARY KEY,
+    user_name TEXT,
+    room_context_json TEXT DEFAULT '{}',
+    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+"""
+
+CREATE_CHAT_MESSAGES_SQL = """
+CREATE TABLE IF NOT EXISTS chat_messages (
+    msg_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    chat_id INTEGER NOT NULL,
+    role TEXT CHECK(role IN ('user', 'assistant')) NOT NULL,
+    content TEXT NOT NULL,
+    timestamp DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+"""
+
 
 def init_db(db_path: str = DEFAULT_DB_PATH) -> None:
-    """Ініціалізує таблицю inspection_logs у базі даних SQLite."""
+    """Ініціалізує таблиці inspection_logs, user_sessions та chat_messages у базі даних SQLite."""
     conn = sqlite3.connect(db_path, timeout=10.0)
     try:
         with conn:
             conn.execute(CREATE_TABLE_SQL)
+            conn.execute(CREATE_USER_SESSIONS_SQL)
+            conn.execute(CREATE_CHAT_MESSAGES_SQL)
+    finally:
+        conn.close()
+
+
+def get_user_session(chat_id: int, db_path: str = DEFAULT_DB_PATH) -> Dict[str, Any]:
+    """Повертає збережений профіль користувача (ім'я та ключові елементи поточного запиту)."""
+    init_db(db_path)
+    conn = sqlite3.connect(db_path, timeout=10.0)
+    conn.row_factory = sqlite3.Row
+    try:
+        cursor = conn.execute(
+            "SELECT chat_id, user_name, room_context_json, updated_at FROM user_sessions WHERE chat_id = ?",
+            (chat_id,),
+        )
+        row = cursor.fetchone()
+        if not row:
+            return {"chat_id": chat_id, "user_name": None, "room_context": {}}
+        try:
+            ctx = json.loads(row["room_context_json"] or "{}")
+        except json.JSONDecodeError:
+            ctx = {}
+        return {
+            "chat_id": row["chat_id"],
+            "user_name": row["user_name"],
+            "room_context": ctx,
+            "updated_at": row["updated_at"],
+        }
+    finally:
+        conn.close()
+
+
+def upsert_user_session(
+    chat_id: int,
+    user_name: Optional[str] = None,
+    room_context: Optional[Dict[str, Any]] = None,
+    db_path: str = DEFAULT_DB_PATH,
+) -> Dict[str, Any]:
+    """
+    Оновлює або створює сесію користувача: зберігає його ім'я та/або ключові параметри приміщення.
+    Нові параметри приміщення зливаються (merge) із уже збереженими в сесії.
+    """
+    current = get_user_session(chat_id, db_path=db_path)
+    final_name = user_name if user_name is not None else current.get("user_name")
+
+    merged_context = dict(current.get("room_context") or {})
+    if room_context is not None:
+        # Якщо змінилася назва приміщення на інше нове приміщення, або передано нові ключі — оновлюємо
+        for k, v in room_context.items():
+            if v is not None:
+                merged_context[k] = v
+
+    conn = sqlite3.connect(db_path, timeout=10.0)
+    try:
+        with conn:
+            conn.execute(
+                """
+                INSERT INTO user_sessions (chat_id, user_name, room_context_json, updated_at)
+                VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+                ON CONFLICT(chat_id) DO UPDATE SET
+                    user_name = excluded.user_name,
+                    room_context_json = excluded.room_context_json,
+                    updated_at = CURRENT_TIMESTAMP
+                """,
+                (chat_id, final_name, json.dumps(merged_context, ensure_ascii=False)),
+            )
+    finally:
+        conn.close()
+
+    return {"chat_id": chat_id, "user_name": final_name, "room_context": merged_context}
+
+
+def clear_user_session(chat_id: int, keep_name: bool = True, db_path: str = DEFAULT_DB_PATH) -> None:
+    """Очищує збережені параметри приміщення та історію повідомлень користувача (при цьому може залишити ім'я)."""
+    current = get_user_session(chat_id, db_path=db_path)
+    saved_name = current.get("user_name") if keep_name else None
+    conn = sqlite3.connect(db_path, timeout=10.0)
+    try:
+        with conn:
+            conn.execute(
+                """
+                INSERT INTO user_sessions (chat_id, user_name, room_context_json, updated_at)
+                VALUES (?, ?, '{}', CURRENT_TIMESTAMP)
+                ON CONFLICT(chat_id) DO UPDATE SET
+                    user_name = excluded.user_name,
+                    room_context_json = '{}',
+                    updated_at = CURRENT_TIMESTAMP
+                """,
+                (chat_id, saved_name),
+            )
+            conn.execute("DELETE FROM chat_messages WHERE chat_id = ?", (chat_id,))
+    finally:
+        conn.close()
+
+
+def add_chat_message(
+    chat_id: int,
+    role: str,
+    content: str,
+    db_path: str = DEFAULT_DB_PATH,
+) -> None:
+    """Додає повідомлення користувача ('user') або відповідь бота ('assistant') до історії переписки."""
+    init_db(db_path)
+    conn = sqlite3.connect(db_path, timeout=10.0)
+    try:
+        with conn:
+            conn.execute(
+                "INSERT INTO chat_messages (chat_id, role, content) VALUES (?, ?, ?)",
+                (chat_id, role, content),
+            )
+    finally:
+        conn.close()
+
+
+def get_chat_history(
+    chat_id: int,
+    limit: int = 10,
+    db_path: str = DEFAULT_DB_PATH,
+) -> List[Dict[str, Any]]:
+    """Повертає останні повідомлення переписки з конкретним користувачем у хронологічному порядку."""
+    init_db(db_path)
+    conn = sqlite3.connect(db_path, timeout=10.0)
+    conn.row_factory = sqlite3.Row
+    try:
+        cursor = conn.execute(
+            """
+            SELECT msg_id, chat_id, role, content, timestamp
+            FROM chat_messages
+            WHERE chat_id = ?
+            ORDER BY msg_id DESC
+            LIMIT ?
+            """,
+            (chat_id, limit),
+        )
+        rows = [dict(row) for row in cursor.fetchall()]
+        rows.reverse()
+        return rows
     finally:
         conn.close()
 
@@ -211,4 +368,3 @@ def format_logs_for_console(
 
     lines.append(sep)
     return "\n".join(lines)
-

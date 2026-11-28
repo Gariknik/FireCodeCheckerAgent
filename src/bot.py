@@ -6,15 +6,22 @@ from telegram import Update
 from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, ContextTypes, filters
 
 from src.agent import FireCodeCheckerAgent
-from src.database import init_db, fetch_recent_logs, fetch_db_summary_stats, format_logs_for_console
+from src.rag import get_rag_engine
+from src.database import (
+    init_db,
+    fetch_recent_logs,
+    fetch_db_summary_stats,
+    format_logs_for_console,
+    get_user_session,
+    clear_user_session,
+    get_chat_history,
+)
 
 load_dotenv()
 
-# Налаштування UTF-8 для консолі Windows
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
 
-# Вимикаємо службовий шум httpx/telegram, щоб під час запиту в консоль виводився тільки ReAct Trace
 logging.basicConfig(level=logging.WARNING)
 logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("httpcore").setLevel(logging.WARNING)
@@ -26,15 +33,66 @@ agent = FireCodeCheckerAgent()
 async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.message:
         return
+    first_name = update.effective_user.first_name if update.effective_user else None
     welcome = (
-        "👋 Вітаю! Я — інженерний AI-агент **FireCodeCheckerAgent** (аудитор норм ДБН В.1.1-7:2016).\n\n"
-        "Надішліть параметри приміщення для перевірки, наприклад:\n"
-        "`Перевірити приміщення: Складський комплекс, площа 250 кв.м, категорія В, кількість людей в приміщенні — 30, оздоблення стін — гіпсокартон Г1, відстань до виходу — 35м.`\n\n"
-        "Команди:\n"
-        "• `/start` — довідка та шаблон\n"
-        "• `/logs` — переглянути останні 5 записів перевірок у БД"
+        f"👋 Вітаю{', ' + first_name if first_name else ''}! Я — інженерний AI-агент **FireCodeCheckerAgent** "
+        "(мультидокументний RAG-аудитор норм ДБН).\n\n"
+        "🧠 **Я маю пам'ять діалогу:** запам'ятовую ваше ім'я та параметри приміщення, яке ми обговорюємо. "
+        "Ви можете спочатку описати об'єкт, а наступними повідомленнями змінювати окремі характеристики "
+        "(наприклад: _«А якщо зменшити відстань до 20м і додати 40 людей?»_) або ставити питання по нормах ДБН!\n\n"
+        "📋 **Приклад запиту на аудит:**\n"
+        "`Привіт, мене звати Ігор. Перевірити приміщення: Складський комплекс, площа 250 кв.м, категорія В, кількість людей в приміщенні — 30, оздоблення стін — Г1, відстань до виходу — 35м.`\n\n"
+        "🛠 **Команди:**\n"
+        "• `/start` — довідка та можливості\n"
+        "• `/memory` — показати, що бот пам'ятає про вас та поточний об'єкт\n"
+        "• `/reset` — очистити пам'ять поточного об'єкта (почати новий об'єкт)\n"
+        "• `/dbn` — список нормативних документів ДБН у базі RAG\n"
+        "• `/logs` — останні 5 записів перевірок у БД"
     )
     await update.message.reply_text(welcome, parse_mode="Markdown")
+
+
+async def memory_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Команда /memory — показує збережене ім'я користувача, ключові параметри об'єкта та історію діалогу."""
+    if not update.message:
+        return
+    chat_id = update.message.chat_id
+    session = get_user_session(chat_id)
+    history = get_chat_history(chat_id, limit=6)
+    user_name = session.get("user_name") or "Не вказано"
+    ctx = session.get("room_context") or {}
+
+    ctx_lines = [f"  • `{k}`: **{v}**" for k, v in ctx.items() if v is not None]
+    ctx_block = "\n".join(ctx_lines) if ctx_lines else "  _(поки немає збереженого об'єкта)_"
+
+    msg = (
+        f"🧠 **Пам'ять сесії (chat_id: {chat_id}):**\n"
+        f"👤 **Ім'я користувача:** {user_name}\n\n"
+        f"🏢 **Ключові елементи поточного запиту:**\n{ctx_block}\n\n"
+        f"💬 **Збережених повідомлень у діалозі:** {len(history)}"
+    )
+    await update.message.reply_text(msg, parse_mode="Markdown")
+
+
+async def reset_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Команда /reset — очищує збережений контекст приміщення для переходу до нового об'єкта."""
+    if not update.message:
+        return
+    clear_user_session(update.message.chat_id, keep_name=True)
+    await update.message.reply_text(
+        "🔄 Контекст поточного приміщення очищено (ваше ім'я збережено). Можете надсилати новий об'єкт для перевірки!"
+    )
+
+
+async def dbn_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Команда /dbn — виводить перелік нормативних документів ДБН, індексованих у гібридному RAG."""
+    if not update.message:
+        return
+    docs = get_rag_engine().list_indexed_documents()
+    lines = ["📚 **Нормативні документи ДБН у базі знань RAG:**\n"]
+    for idx, d in enumerate(docs, start=1):
+        lines.append(f"{idx}. **{d['doc_title']}** _(правил у індексі: {d['rules_count']})_")
+    await update.message.reply_text("\n".join(lines), parse_mode="Markdown")
 
 
 async def logs_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -65,19 +123,18 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
     chat_id = update.message.chat_id
     user_text = update.message.text
+    first_name = update.effective_user.first_name if update.effective_user else None
 
-    # Під час запиту в консоль у реальному часі виводиться тільки ReAct Trace (print_trace=True)
-    result = agent.run_react_inspection(
+    result = agent.handle_conversation(
         chat_id=chat_id,
         message_text=user_text,
+        telegram_first_name=first_name,
         print_trace=True,
     )
     if not result["success"]:
         await update.message.reply_text(result["error"])
         return
 
-    # Інструмент send_telegram_report вже відправляє повідомлення через Telegram API.
-    # Відправляємо через reply_text лише якщо інструмент не доставив його напряму.
     if not result.get("delivered_via_api", False):
         try:
             await update.message.reply_text(
@@ -94,6 +151,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
 def run_telegram_bot() -> None:
     init_db()
+    get_rag_engine()
     token = os.getenv("TELEGRAM_BOT_TOKEN", "")
     if not token or token == "YOUR_BOT_TOKEN":
         raise RuntimeError(
@@ -101,6 +159,9 @@ def run_telegram_bot() -> None:
         )
     app = ApplicationBuilder().token(token).build()
     app.add_handler(CommandHandler("start", start_cmd))
+    app.add_handler(CommandHandler("memory", memory_cmd))
+    app.add_handler(CommandHandler("reset", reset_cmd))
+    app.add_handler(CommandHandler("dbn", dbn_cmd))
     app.add_handler(CommandHandler("logs", logs_cmd))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     app.run_polling()

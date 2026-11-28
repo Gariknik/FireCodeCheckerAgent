@@ -6,11 +6,13 @@ from typing import Optional
 
 from src.agent import FireCodeCheckerAgent
 from src.console_style import Style, colorize_react_block
+from src.rag import get_rag_engine
 from src.database import (
     init_db,
     fetch_recent_logs,
     fetch_db_summary_stats,
     format_logs_for_console,
+    clear_user_session,
 )
 
 # Налаштування UTF-8 для консолі Windows
@@ -35,41 +37,50 @@ def show_logs_in_console(
 
 
 def run_demo_scenarios() -> None:
-    """Запускає набір із 6 демонстраційних сценаріїв перевірки ДБН В.1.1-7:2016."""
+    """Запускає набір демонстраційних сценаріїв: аудит ДБН, діалогова пам'ять та мультидокументний RAG."""
     os.environ["TELEGRAM_BOT_TOKEN"] = "YOUR_BOT_TOKEN"
     init_db()
+    rag = get_rag_engine()
     agent = FireCodeCheckerAgent()
+
+    print(f"{Style.BOLD}{Style.CYAN}📚 Індексовані документи ДБН у гібридному RAG:{Style.RESET}")
+    for doc in rag.list_indexed_documents():
+        print(f"  • {Style.BOLD}{doc['doc_title']}{Style.RESET} ({doc['rules_count']} правил)")
+    print()
+
+    # Очищуємо тестову сесію перед демонстрацією багатоходового діалогу
+    clear_user_session(987654321, keep_name=False)
 
     scenarios = [
         (
             987654321,
-            "Перевірити приміщення: Складський комплекс, площа 250 кв.м, категорія В, оздоблення стін — гіпсокартон Г1, відстань до виходу — 35м.",
-            "СЦЕНАРІЙ 1 (FAILED — базовий ReAct Trace з перефразуванням запиту)",
+            "Привіт, мене звати Ігор. Перевірити приміщення: Складський комплекс, площа 250 кв.м, категорія В, оздоблення стін — гіпсокартон Г1, відстань до виходу — 35м.",
+            "СЦЕНАРІЙ 1 (Знайомство + FAILED аудит: бот запам'ятовує ім'я 'Ігор' та параметри складу)",
         ),
         (
-            987654322,
-            "Перевірити приміщення: Серверна кімната, площа 45 кв.м, категорія В, кількість людей в приміщенні — 5, оздоблення стін — Г1, відстань до виходу — 12м, ширина дверей 0.9м, висота дверей 2.1м, назовні.",
-            "СЦЕНАРІЙ 2 (PASSED — повна відповідність нормам ДБН В.1.1-7:2016)",
+            987654321,
+            "А якщо зменшити відстань евакуації до 20м і додати кількість людей в приміщенні — 30 осіб?",
+            "СЦЕНАРІЙ 2 (Пам'ять діалогу: уточнення параметрів того ж складу без повторення назви та площі -> PASSED)",
         ),
         (
-            987654323,
-            "Перевірити приміщення: Офіс 302 (без категорії), площа 60 кв.м, кількість людей в приміщенні — 20 осіб, оздоблення стін — Г1, відстань до виходу — 18м, двері 0.9х2.1м, назовні.",
-            "СЦЕНАРІЙ 3 (PASSED — приміщення без категорії + кількість людей + компактний розмір дверей)",
+            987654321,
+            "Як мене звати і який об'єкт ми зараз перевіряємо?",
+            "СЦЕНАРІЙ 3 (Перевірка пам'яті діалогу: бот називає ім'я користувача та всі збережені параметри)",
+        ),
+        (
+            987654321,
+            "Які вимоги до автоматичного пожежогасіння АСПГ за ДБН В.2.5-56 та ширини пожежного проїзду за ДБН Б.2.2-12?",
+            "СЦЕНАРІЙ 4 (RAG-консультація по декількох нормативних документах ДБН у діалозі)",
         ),
         (
             987654324,
             "Перевірити приміщення: Конференц-зал, площа 70 кв.м, кількість людей в приміщенні — 60 осіб, 1 вихід, двері 0.9х2.0м, всередину, відстань до виходу — 20м.",
-            "СЦЕНАРІЙ 4 (FAILED — порушення норм для >50 людей: щільність, ширина дверей <1.2м, 1 вихід, двері всередину)",
+            "СЦЕНАРІЙ 5 (FAILED — порушення норм для >50 людей: щільність, ширина дверей <1.2м, 1 вихід, двері всередину)",
         ),
         (
             987654325,
-            "Перевірити приміщення: Дільниця фарбування, площа 120 кв.м, категорія А, висота стелі 1.85м, оздоблення стін — пластик Г3, відстань до виходу — 22м, двері 0.8х1.85м, виходів 1.",
-            "СЦЕНАРІЙ 5 (FAILED — категорія А: порушення відстані >15м, оздоблення Г3, висоти стелі та дверей <2.0м, 1 вихід при >100м²)",
-        ),
-        (
-            987654326,
-            "Перевірити приміщення без площі",
-            "СЦЕНАРІЙ 6 (ValidationError — перевірка контролю РИЗИКУ 1)",
+            "Перевірити приміщення: Логістичний термінал, площа 1200 кв.м, категорія В, без СПС, без АСПГ, протипожежна відстань 4м, пожежний проїзд 3.0м.",
+            "СЦЕНАРІЙ 6 (FAILED — мультидокументний аудит за ДБН В.2.5-56:2014 та ДБН Б.2.2-12:2019)",
         ),
     ]
 
@@ -77,15 +88,13 @@ def run_demo_scenarios() -> None:
         print(f"{Style.BOLD}{Style.BLUE}{'=' * 95}{Style.RESET}")
         print(f"{Style.BG_BLUE} ▶ {title} {Style.RESET}")
         print(f"{Style.BOLD}{Style.BLUE}{'=' * 95}{Style.RESET}")
-        res = agent.run_react_inspection(chat_id=chat_id, message_text=msg)
+        res = agent.handle_conversation(chat_id=chat_id, message_text=msg)
         print(f"\n{Style.BOLD}{Style.MAGENTA}─── ReAct Trace ───{Style.RESET}")
         print(colorize_react_block(res["react_trace"]))
 
         if res["success"]:
-            print("\n--- Telegram Output (Pydantic FireSafetyReportOutput) ---")
+            print(f"\n{Style.BOLD}{Style.CYAN}─── Відповідь у Telegram ───{Style.RESET}")
             print(res["formatted_telegram_message"])
-            print("\n--- Metrics & SQLite Log ---")
-            print(json.dumps({"db_log": res["db_log"], "metrics": res["metrics"]}, ensure_ascii=False, indent=2))
         else:
             print("\n--- Повідомлення користувачу (ValidationError Control) ---")
             print(res["error"])
@@ -96,7 +105,7 @@ def run_demo_scenarios() -> None:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="FireCodeCheckerAgent — інженерний AI-агент аудиту норм ДБН В.1.1-7:2016"
+        description="FireCodeCheckerAgent — інженерний AI-агент аудиту норм ДБН з RAG та пам'яттю діалогу"
     )
     parser.add_argument(
         "--bot",
@@ -148,7 +157,7 @@ if __name__ == "__main__":
     elif args.query:
         os.environ["TELEGRAM_BOT_TOKEN"] = "YOUR_BOT_TOKEN"
         init_db()
-        FireCodeCheckerAgent().run_react_inspection(
+        FireCodeCheckerAgent().handle_conversation(
             chat_id=987654321,
             message_text=args.query,
             print_trace=True,
