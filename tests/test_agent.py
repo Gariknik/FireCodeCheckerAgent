@@ -474,6 +474,30 @@ class TestFireCodeCheckerAgent(unittest.TestCase):
         self.assertIn("🔎 Observation:", colored)
         self.assertIn("🏁 Final Answer:", colored)
 
+    def test_freeform_questions_with_strict_normative_template(self) -> None:
+        # 1. Довільне запитання зі згадкою "категорії В" (без збереженого об'єкта) — має відповісти за шаблоном, а не впасти з ValidationError
+        q1 = "Яка максимальна відстань евакуації для приміщення категорії В?"
+        res1 = self.agent.handle_conversation(chat_id=900100, message_text=q1)
+        self.assertTrue(res1["success"])
+        self.assertEqual(res1["mode"], "CONVERSATION")
+        self.assertIn("📘 **НОРМАТИВНА ДОВІДКА ЗА ДБН / ДСТУ**", res1["formatted_telegram_message"])
+        self.assertIn("Пункт 7.2.5 ДБН В.1.1-7:2016", res1["formatted_telegram_message"])
+
+        # 2. Довільне запитання зі згадкою "60 людей"
+        q2 = "Скільки потрібно евакуаційних виходів якщо в залі перебуває 60 людей?"
+        res2 = self.agent.handle_conversation(chat_id=900101, message_text=q2)
+        self.assertTrue(res2["success"])
+        self.assertEqual(res2["mode"], "CONVERSATION")
+        self.assertIn("Пункт 7.2.2 ДБН В.1.1-7:2016", res2["formatted_telegram_message"])
+
+        # 3. Довільне запитання про кнопки дистанційного пуску пожежних насосів у шафах ПКК
+        q3 = "Де розміщуються кнопки дистанційного пуску пожежних насосів у шафах пожежних кран-комплектів?"
+        res3 = self.agent.handle_conversation(chat_id=900102, message_text=q3)
+        self.assertTrue(res3["success"])
+        self.assertEqual(res3["mode"], "CONVERSATION")
+        self.assertIn("📘 **НОРМАТИВНА ДОВІДКА ЗА ДБН / ДСТУ**", res3["formatted_telegram_message"])
+        self.assertIn("Пункт 11.3.1.4 ДБН В.2.5-56:2014", res3["formatted_telegram_message"])
+
 
 if __name__ == "__main__":
     unittest.main()

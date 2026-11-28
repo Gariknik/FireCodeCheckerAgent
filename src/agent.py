@@ -5,7 +5,14 @@ from typing import Dict, Any, List, Tuple, Optional
 from dotenv import load_dotenv
 from pydantic import ValidationError
 
-from src.schemas import BuildingRoomInput, DefectItem, FireSafetyReportOutput
+from src.schemas import (
+    BuildingRoomInput,
+    DefectItem,
+    FireSafetyReportOutput,
+    NormativeCitationItem,
+    NormativeConsultationOutput,
+    parse_clause_and_doc,
+)
 from src.tools import search_fire_code_web, send_telegram_report, log_inspection_result
 from src.console_style import Style, colorize_react_block
 from src.database import (
@@ -817,18 +824,18 @@ class FireCodeCheckerAgent:
         chat_history: List[Dict[str, Any]],
     ) -> Optional[str]:
         """
-        Генерує живу експертну відповідь на будь-яке питання користувача через LLM
-        (Gemini 3.5 Flash Lite або OpenRouter gpt-4o-mini) на основі знайдених у RAG фрагментів ДБН/ДСТУ.
+        Генерує стислий експертний висновок (2-4 речення) на довільне питання користувача через LLM
+        (Gemini 3.5 Flash Lite або OpenRouter gpt-4o-mini) з обов'язковою згадкою 'Пункт X.Y ДБН ...'.
         """
         if os.getenv("DISABLE_LIVE_LLM") == "1" or not self._has_live_llm_keys():
             return None
 
         rag_context_block = "\n\n".join(
             f"[{idx}] {h['dbn_code']}: {h['rule_text']} (Джерело: {h['source_url']})"
-            for idx, h in enumerate(rag_hits[:6], start=1)
+            for idx, h in enumerate(rag_hits[:5], start=1)
         )
         history_block = "\n".join(
-            f"{m['role']}: {m['content'][:250]}" for m in chat_history[-4:]
+            f"{m['role']}: {m['content'][:200]}" for m in chat_history[-4:]
         )
         system_instruction = (
             "Ви — інженерний AI-агент FireCodeCheckerAgent, експерт із протипожежних норм України "
@@ -836,13 +843,14 @@ class FireCodeCheckerAgent:
             "ДСТУ CEN/TS 54-14:2021, ДСТУ EN 54-4:2003).\n"
             f"Ім'я користувача: {user_name or 'Користувач'}.\n"
             f"Поточний об'єкт користувача в пам'яті: {json.dumps(saved_ctx, ensure_ascii=False)}.\n"
-            "Дайте чітку, точну та дружню відповідь українською мовою на питання користувача, спираючись на знайдені у RAG фрагменти ДБН/ДСТУ. "
-            "Обов'язково вкажіть точні коди пунктів ДБН/ДСТУ, числові значення та посилання у форматі [Код ДБН](source_url)."
+            "Сформулюйте стислу, точну відповідь-висновок (2–4 речення) українською мовою на запитання користувача "
+            "на основі наданих фрагментів RAG. Обов'язково прямо в тексті відповіді вказуйте посилання у форматі: "
+            "«відповідно до Пункту [номер пункту] [шифр ДБН/ДСТУ]»."
         )
         user_prompt = (
             f"Історія діалогу:\n{history_block}\n\n"
-            f"Знайдені фрагменти з бази знань RAG (PDF ДБН/ДСТУ):\n{rag_context_block}\n\n"
-            f"Питання користувача: {question}"
+            f"Знайдені фрагменти з бази знань RAG:\n{rag_context_block}\n\n"
+            f"Запитання користувача: {question}"
         )
 
         # 1. Спроба через Gemini API (gemini-3.5-flash-lite)
@@ -872,7 +880,7 @@ class FireCodeCheckerAgent:
                             {"role": "system", "content": system_instruction},
                             {"role": "user", "content": user_prompt},
                         ],
-                        "max_tokens": 700,
+                        "max_tokens": 350,
                     },
                     timeout=15,
                 )
@@ -886,6 +894,56 @@ class FireCodeCheckerAgent:
 
         return None
 
+    def format_freeform_normative_response(
+        self,
+        chat_id: int,
+        question: str,
+        rag_hits: List[Dict[str, str]],
+        user_name: Optional[str],
+        saved_ctx: Dict[str, Any],
+    ) -> NormativeConsultationOutput:
+        """
+        Формує структуровану відповідь за шаблоном NormativeConsultationOutput
+        із посиланнями у форматі 'Пункт {clause} {doc_code}'.
+        """
+        citations: List[NormativeCitationItem] = []
+        for hit in rag_hits[:3]:
+            clause, doc_code = parse_clause_and_doc(hit["dbn_code"])
+            citations.append(
+                NormativeCitationItem(
+                    clause=clause,
+                    doc_code=doc_code,
+                    rule_text=hit["rule_text"],
+                    source_url=hit["source_url"],
+                )
+            )
+
+        chat_hist = get_chat_history(chat_id, limit=6, db_path=self.db_path)
+        llm_summary = self._generate_llm_rag_answer(
+            user_name=user_name,
+            question=question,
+            rag_hits=rag_hits,
+            saved_ctx=saved_ctx,
+            chat_history=chat_hist,
+        )
+
+        if llm_summary:
+            short_answer = llm_summary
+        elif citations:
+            top = citations[0]
+            short_answer = f"Відповідно до **Пункту {top.clause} {top.doc_code}**: {top.rule_text}"
+        else:
+            short_answer = "У базі нормативних документів ДБН/ДСТУ не знайдено точного збігу за вашим запитом."
+
+        return NormativeConsultationOutput(
+            question=question,
+            short_answer=short_answer,
+            citations=citations,
+            user_name=user_name,
+            active_room_name=saved_ctx.get("room_name"),
+            active_room_area=saved_ctx.get("area_sqm"),
+        )
+
     def handle_conversation(
         self,
         chat_id: int,
@@ -896,9 +954,9 @@ class FireCodeCheckerAgent:
         """
         Інтелектуальний маршрутизатор діалогу з пам'яттю користувача та мультидокументним RAG:
         1. Розпізнає та запам'ятовує Ім'я користувача.
-        2. Якщо повідомлення містить параметри приміщення (нові або уточнення до збереженого об'єкта) — запускає ReAct-аудит.
-        3. Якщо повідомлення є питанням по нормах ДБН — виконує RAG-пошук по 5 документах ДБН і надає консультацію.
-        4. Якщо повідомлення є привітанням, знайомством або запитом до пам'яті («Як мене звати?», «Що ми перевіряємо?») — відповідає в діалозі.
+        2. Розрізняє довільні запитання по нормах ДБН/ДСТУ (навіть якщо в питанні згадано категорію чи кількість людей)
+           та запити на аудит конкретного приміщення.
+        3. На будь-яке запитання відповідає строго за шаблоном NormativeConsultationOutput ('Пункт X.Y ДБН ...').
         """
         session = get_user_session(chat_id, db_path=self.db_path)
         detected_name = self.extract_user_name(message_text)
@@ -908,8 +966,33 @@ class FireCodeCheckerAgent:
 
         partial_fields = self.extract_partial_room_fields(message_text)
         saved_ctx = session.get("room_context") or {}
+        lower_msg = message_text.lower().strip()
 
-        # Перевіряємо, чи є в повідомленні технічні параметри приміщення для аудиту
+        # Перевіряємо, чи це явний запит на перевірку приміщення або зміну параметрів збереженого об'єкта
+        is_explicit_check = bool(
+            re.search(r"(?:перевірити|перевір|аудит)\s+(?:приміщення|об'єкт)", lower_msg)
+        )
+        is_followup_modification = bool(
+            saved_ctx.get("room_name")
+            and saved_ctx.get("area_sqm")
+            and re.search(
+                r"^(?:а\s+якщо|що\s+якщо|зміни|додай|встановили|нехай|тепер|зменш|збільш)",
+                lower_msg,
+            )
+        )
+        # Перевіряємо, чи це запитання у довільному форматі про норми ДБН/ДСТУ
+        is_interrogative_question = bool(
+            not is_explicit_check
+            and not is_followup_modification
+            and (
+                "?" in lower_msg
+                or re.search(
+                    r"^(?:яка|який|які|скільки|скількох|чи\s+|де\s+|коли\s+|як\s+|чому\s+|підкаж|розкаж|поясн|назви|що\s+каже|за\s+яким|вимоги\s+до|норма\s+)",
+                    lower_msg,
+                )
+            )
+        )
+
         tech_keys = {
             "area_sqm", "category", "height_m", "occupancy", "doors_count",
             "door_height_m", "door_width_m", "door_opening", "wall_finish",
@@ -917,9 +1000,17 @@ class FireCodeCheckerAgent:
             "fire_distance_m", "fire_road_width_m",
         }
         has_tech_params = any(k in partial_fields for k in tech_keys)
-        is_explicit_check = bool(re.search(r"перевірити\s+приміщення", message_text, flags=re.IGNORECASE))
+        can_run_audit = (
+            is_explicit_check
+            or is_followup_modification
+            or (
+                has_tech_params
+                and not is_interrogative_question
+                and (partial_fields.get("area_sqm") is not None or saved_ctx.get("area_sqm") is not None)
+            )
+        )
 
-        if has_tech_params or is_explicit_check:
+        if can_run_audit:
             return self.run_react_inspection(
                 chat_id=chat_id,
                 message_text=message_text,
@@ -927,32 +1018,21 @@ class FireCodeCheckerAgent:
                 use_memory=True,
             )
 
-        # Інакше — це діалогове повідомлення або консультаційний RAG-запит по ДБН
+        # Інакше — це запитання у довільному форматі або діалогове повідомлення
         add_chat_message(chat_id, "user", message_text, db_path=self.db_path)
         greeting_name = f", {user_name}" if user_name else ""
-        lower_msg = message_text.lower()
 
-        # Перевірка, чи користувач запитує про збережену пам'ять / своє ім'я / поточний об'єкт
         is_memory_query = any(
             phrase in lower_msg
-            for phrase in ["як мене звати", "хто я", "що ти пам'ятаєш", "яке приміщення", "мій об'єкт", "нагадай"]
+            for phrase in ["як мене звати", "хто я", "що ти пам'ятаєш", "яке приміщення ми", "мій об'єкт", "нагадай"]
         )
-        is_only_greeting_or_intro = bool(detected_name) or any(
-            lower_msg.strip().startswith(g) for g in ["привіт", "вітаю", "добрий день", "доброго дня", "хей"]
-        )
+        is_only_greeting_or_intro = (
+            bool(detected_name)
+            or any(lower_msg.startswith(g) for g in ["привіт", "вітаю", "добрий день", "доброго дня", "хей"])
+        ) and not is_interrogative_question
 
-        # Шукаємо релевантні норми у мультидокументному RAG для будь-якого запитання
         rag_hits = search_fire_code_web(message_text)
-        is_dbn_question = (not is_memory_query and not is_only_greeting_or_intro and len(rag_hits) > 0) or any(
-            kw in lower_msg
-            for kw in [
-                "дбн", "дсту", "54-14", "54-4", "норм", "вимог", "спс", "аспг",
-                "сигналізац", "пожежогасін", "оповіщен", "димовидален", "сповіщувач",
-                "рпс", "живлен", "акумулятор", "акб", "проїзд", "відстан", "розрив",
-                "житлов", "громадськ", "коридор", "сходов", "дверей", "висота", "ширина",
-                "скількох", "скільки", "який ", "яка ", "які ", "?",
-            ]
-        )
+        is_dbn_question = (not is_memory_query and not is_only_greeting_or_intro and len(rag_hits) > 0) or is_interrogative_question
 
         if print_trace:
             header_bar = f"{Style.BOLD}{Style.BLUE}{'═' * 95}{Style.RESET}"
@@ -965,44 +1045,28 @@ class FireCodeCheckerAgent:
             )
             print(
                 colorize_react_block(
-                    f'Thought: Діалогове повідомлення від користувача {user_name or "Невідомий"}: "{message_text}"'
+                    f'Thought: Отримано запитання у довільному форматі від {user_name or "Користувача"}: "{message_text}"'
                 ),
                 flush=True,
             )
 
-        if is_dbn_question and rag_hits:
+        if is_dbn_question and rag_hits and not is_memory_query:
             if print_trace:
                 print(
                     colorize_react_block(
                         f'Action: search_fire_code_web(query="{message_text}")\n'
-                        f"Observation: {json.dumps(rag_hits[:4], ensure_ascii=False, indent=2)}"
+                        f"Observation: {json.dumps(rag_hits[:3], ensure_ascii=False, indent=2)}"
                     ),
                     flush=True,
                 )
-            chat_hist = get_chat_history(chat_id, limit=6, db_path=self.db_path)
-            llm_answer = self._generate_llm_rag_answer(
-                user_name=user_name,
+            consultation = self.format_freeform_normative_response(
+                chat_id=chat_id,
                 question=message_text,
                 rag_hits=rag_hits,
+                user_name=user_name,
                 saved_ctx=saved_ctx,
-                chat_history=chat_hist,
             )
-            if llm_answer:
-                reply_text = llm_answer
-            else:
-                lines = [f"📚 **Консультація за базою нормативних документів ДБН/ДСТУ{greeting_name}:**\n"]
-                for idx, hit in enumerate(rag_hits[:3], start=1):
-                    lines.append(
-                        f"{idx}. **{hit['dbn_code']}**:\n"
-                        f"   _{hit['rule_text']}_\n"
-                        f"   🔗 Джерело: [{hit['dbn_code']}]({hit['source_url']})"
-                    )
-                if saved_ctx.get("room_name"):
-                    lines.append(
-                        f"\n💡 _Пам'ятаю, що ми працюємо над об'єктом «{saved_ctx['room_name']}» "
-                        f"(площа {saved_ctx.get('area_sqm')} м²). Можете надіслати нові параметри для його перерахунку!_"
-                    )
-                reply_text = "\n".join(lines)
+            reply_text = consultation.format_telegram_message()
         elif is_memory_query or is_only_greeting_or_intro:
             ctx_summary = "поки що не задано жодного приміщення для перевірки."
             if saved_ctx.get("room_name"):

@@ -1,5 +1,30 @@
-from typing import List, Optional
+import re
+from typing import List, Optional, Tuple
 from pydantic import BaseModel, Field, field_validator
+
+
+def parse_clause_and_doc(raw_dbn_code: str) -> Tuple[str, str]:
+    """
+    Розділяє рядок коду норми (наприклад, 'ДБН В.1.1-7:2016 п. 7.2.5' або
+    'ДБН В.2.5-56:2014 Пункт 11.3.1.4 (стор. 31-45)') на:
+    (номер_пункту, назва_документа_ДБН_або_ДСТУ).
+    Результат використовується у шаблоні: 'Пункт {clause} {doc_code}'.
+    """
+    cleaned = re.sub(r"\s*#\d+$", "", raw_dbn_code.strip())
+    cleaned = re.sub(r"\s*\(стор\.\s*[\d\-]+\)", "", cleaned).strip()
+
+    m = re.match(
+        r"^(ДБН\s+[^\s]+|ДСТУ(?:\s+CEN/TS|\s+EN)?\s+[^\s]+)\s+(?:п\.|пункт|Пункт|Таблиця|таблиця|Розділ)?\s*(.+)$",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    if m:
+        doc_code = m.group(1).strip()
+        clause = m.group(2).strip()
+        clause = re.sub(r"^(?:п\.|пункт)\s*", "", clause, flags=re.IGNORECASE).strip()
+        return clause, doc_code
+
+    return "загальний", cleaned
 
 
 class BuildingRoomInput(BaseModel):
@@ -69,8 +94,10 @@ class FireSafetyReportOutput(BaseModel):
         else:
             defects_lines = []
             for idx, d in enumerate(self.defects, start=1):
+                clause, doc_code = parse_clause_and_doc(d.dbn_code)
                 defects_lines.append(
                     f"{idx}. {d.parameter}: Фактично {d.actual_value} (Вимога: {d.required_value}).\n"
+                    f"   Норма: Пункт {clause} {doc_code}\n"
                     f"   Посилання: [{d.dbn_code}]({d.source_url})"
                 )
             defects_block = "\n".join(defects_lines)
@@ -85,3 +112,52 @@ class FireSafetyReportOutput(BaseModel):
                 f"🔗 Перевірені джерела:\n"
                 f"{sources_block}"
             )
+
+
+class NormativeCitationItem(BaseModel):
+    clause: str = Field(description="Номер пункту (наприклад, 7.2.5 або 11.3.1.4)")
+    doc_code: str = Field(description="Шифр документа (наприклад, ДБН В.1.1-7:2016 або ДБН В.2.5-56:2014)")
+    rule_text: str = Field(description="Зміст нормативної вимоги")
+    source_url: str = Field(description="Перевірене посилання на документ")
+
+
+class NormativeConsultationOutput(BaseModel):
+    """Сувора Pydantic-схема шаблонної відповіді на довільне запитання користувача за нормами ДБН/ДСТУ."""
+    question: str
+    short_answer: str
+    citations: List[NormativeCitationItem] = Field(default_factory=list)
+    user_name: Optional[str] = None
+    active_room_name: Optional[str] = None
+    active_room_area: Optional[float] = None
+
+    def format_telegram_message(self) -> str:
+        """
+        Формує відповідь на довільне запитання строго за шаблоном із посиланням на норми:
+        'Пункт {clause} {doc_code}'.
+        """
+        user_line = f"👤 Користувач: {self.user_name}\n" if self.user_name else ""
+        citations_lines = []
+        for idx, c in enumerate(self.citations, start=1):
+            citations_lines.append(
+                f"{idx}. **Пункт {c.clause} {c.doc_code}**:\n"
+                f"   «{c.rule_text}»\n"
+                f"   🔗 Посилання: [Пункт {c.clause} {c.doc_code}]({c.source_url})"
+            )
+        citations_block = "\n\n".join(citations_lines)
+
+        room_footer = ""
+        if self.active_room_name:
+            area_str = f" (площа {self.active_room_area:g} м²)" if self.active_room_area else ""
+            room_footer = (
+                f"\n\n💡 _Об'єкт у пам'яті діалогу: «{self.active_room_name}»{area_str}._"
+            )
+
+        return (
+            f"📘 **НОРМАТИВНА ДОВІДКА ЗА ДБН / ДСТУ**\n"
+            f"{user_line}"
+            f"❓ **Запитання:** _{self.question}_\n\n"
+            f"✅ **Відповідь:**\n{self.short_answer}\n\n"
+            f"📑 **Нормативні посилання:**\n"
+            f"{citations_block}"
+            f"{room_footer}"
+        )
