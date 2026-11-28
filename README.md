@@ -55,6 +55,138 @@
 
 ---
 
+## 🗺 Схема роботи сервісу (Architecture & Workflow)
+
+### 1. Граф архітектури та маршрутизації запитів (Mermaid Flowchart)
+
+```mermaid
+flowchart TD
+    User(["👤 Користувач (Telegram / CLI)"]) -->|"Повідомлення або команда"| Bot["🤖 Telegram Bot / CLI (src/bot.py, main.py)"]
+    Bot --> Router{"🧠 Маршрутизатор діалогу\nhandle_conversation (src/agent.py)"}
+
+    %% Пам'ять сесії
+    Router <-->|"Читання / оновлення імені\nта параметрів об'єкта"| MemDB[("💾 SQLite Memory\nuser_sessions & chat_messages")]
+
+    %% Гілка 1: Аудит приміщення
+    Router -->|"1. Параметри приміщення\n(нові або уточнення)"| Extract["⚡ Парсинг та Merge контексту\n(gemini-3.5-flash-lite)"]
+    Extract --> Validate{"✅ Pydantic Валідація\nBuildingRoomInput"}
+    Validate -->|"ValidationError"| ErrReply["⚠️ Підказка із шаблоном\nвведення даних"]
+    Validate -->|"VALID"| ReAct["🔄 ReAct Цикл Пошуку Норм\n(openai/gpt-4o-mini)"]
+
+    %% Гілка 2: Консультація по ДБН/ДСТУ
+    Router -->|"2. Питання по нормах\nДБН / ДСТУ"| RAGSearch["🔎 Гібридний RAG-пошук\nsearch_fire_code_web (src/rag.py)"]
+    ReAct <-->|"Пошук + перефразування\nпри Observation: []"| RAGSearch
+
+    %% База RAG
+    subgraph RAG_Knowledge_Base ["📚 База знань RAG (7 PDF-документів — 563 стор. / 1 998 чанків)"]
+        PDFs["📄 5 сканованих PDF ДБН + 2 текстових PDF ДСТУ"] -->|"pypdf + Gemini 3.5 Flash OCR"| OCRCache[("🗄 Кеш чанків та TF-IDF векторів\nrag_chunks & ocr_extracted_chunks.json")]
+    end
+    RAGSearch <-->|"TF-IDF + 4-gram Cosine Similarity\n+ Whitelist Filter"| OCRCache
+
+    %% Оцінка та генерація звіту
+    ReAct -->|"Знайдені норми ДБН"| Eval["📐 Аналітична перевірка обмежень\nevaluate_compliance (deepseek-v4-flash-0731)"]
+    Eval --> OutSchema["📋 Pydantic Вихідна Схема\nFireSafetyReportOutput (PASSED / FAILED)"]
+    OutSchema --> LogDB[("📊 SQLite Журнал Аудитів\ninspection_logs (токени + вартість $)")]
+    OutSchema --> Deliver["📨 Відправка звіту в Telegram\nsend_telegram_report"]
+
+    %% Генерація LLM-відповіді на питання
+    RAGSearch -->|"Топ-6 релевантних пунктів ДБН/ДСТУ\n+ Ім'я + Контекст об'єкта"| LLMAnswer["💬 Генерація експертної відповіді LLM\n_generate_llm_rag_answer (Gemini / OpenRouter)"]
+
+    %% Гілка 3: Знайомство та пам'ять
+    Router -->|"3. Знайомство / Запит пам'яті\n(/memory, /reset)"| MemReply["👋 Персоналізована відповідь\nіз пам'яті сесії"]
+
+    %% Виходи
+    Deliver --> User
+    LLMAnswer --> User
+    MemReply --> User
+    ErrReply --> User
+    ReAct -.->|"Живий кольоровий лог (colorama)"| Console["🖥 Консоль сервера: ReAct Trace"]
+```
+
+---
+
+### 2. Діаграма послідовності багатоходового діалогу (Sequence Diagram)
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor U as 👤 Користувач (Telegram)
+    participant B as 🤖 Bot (src/bot.py)
+    participant A as 🧠 Agent (src/agent.py)
+    participant M as 💾 SQLite (Memory & Logs)
+    participant R as 📚 Hybrid RAG (1998 чанків PDF)
+    participant L as ✨ LLM Stack (Gemini / OpenRouter)
+
+    Note over U,L: Крок 1: Знайомство та первинний аудит приміщення
+    U->>B: "Привіт, мене звати Ігор. Склад, площа 250 кв.м, кат. В, відстань 35м"
+    B->>A: handle_conversation(chat_id, text)
+    A->>M: Зберігає user_name="Ігор" та room_context (250 м², кат. В, 35 м)
+    A->>A: Валідація BuildingRoomInput -> VALID
+    A->>R: search_fire_code_web("...гранична відстань евакуації категорія В")
+    R-->>A: ДБН В.1.1-7:2016 п. 7.2.5 (макс. 25 м)
+    A->>A: evaluate_compliance() -> FAILED (35 м > 25 м)
+    A->>M: log_inspection_result() -> inspection_logs (токени, USD)
+    A-->>U: 🔴 Звіт FAILED (Порушення п. 7.2.5, Користувач: Ігор)
+
+    Note over U,L: Крок 2: Уточнення параметрів без повторення назви та площі
+    U->>B: "А якщо зменшити відстань до 20м і додати 30 людей?"
+    B->>A: handle_conversation(chat_id, text)
+    A->>M: Завантажує контекст "Склад" (250 м², кат. В) + оновлює (20 м, 30 осіб)
+    A->>R: search_fire_code_web("...кількість людей, відстань евакуації")
+    R-->>A: п. 7.2.1 (>= 1.5 м²/особу), п. 7.2.5 (<= 25 м)
+    A->>A: evaluate_compliance() -> PASSED
+    A-->>U: 🟢 Звіт PASSED (Усі норми виконано, Користувач: Ігор)
+
+    Note over U,L: Крок 3: Експертне питання по PDF-документах ДБН / ДСТУ
+    U->>B: "Які вимоги до кран-комплектів та димовидалення за ДБН В.2.5-56?"
+    B->>A: handle_conversation(chat_id, text)
+    A->>R: Гібридний пошук по 1 998 OCR/PDF чанках
+    R-->>A: Топ-6 пунктів (п. 10.1, п. 11.3.1.2, п. 11.3.1.4 зі стор. 31-45 PDF)
+    A->>L: _generate_llm_rag_answer(Ігор + Склад 250 м² + чанки PDF)
+    L-->>A: Персоналізована інженерна відповідь із посиланнями на ДБН
+    A-->>U: 📚 Розгорнута консультація з прив'язкою до Складу 250 м²
+```
+
+---
+
+### 3. Текстова блок-схема конвеєра даних (ASCII Overview)
+
+```text
+┌───────────────────────────────────────────────────────────────────────────────────┐
+│                         ВХІДНЕ ПОВІДОМЛЕННЯ (Telegram / CLI)                      │
+└─────────────────────────────────────────┬─────────────────────────────────────────┘
+                                          ▼
+┌───────────────────────────────────────────────────────────────────────────────────┐
+│                МАРШРУТИЗАТОР ДІАЛОГУ ТА ПАМ'ЯТІ (src/agent.py)                    │
+│  • Витягує Ім'я користувача ("Ігор") ──► зберігає в SQLite (user_sessions)        │
+│  • Зливає (merge) нові параметри зі збереженим об'єктом користувача               │
+└──────┬──────────────────────────────────┬──────────────────────────────────┬──────┘
+       │ 1. Параметри об'єкта             │ 2. Питання по ДБН/ДСТУ           │ 3. Діалог / /memory
+       ▼                                  ▼                                  ▼
+┌────────────────────────────┐   ┌─────────────────────────────────┐  ┌─────────────────────────┐
+│ PYDANTIC ВАЛІДАЦІЯ ВХОДУ   │   │ ГІБРИДНИЙ RAG-ДВИГУН (src/rag)  │  │ ВІДПОВІДЬ ІЗ ПАМ'ЯТІ    │
+│ BuildingRoomInput          │   │ • 7 PDF (563 стор., 1998 чанків)│  │ Ім'я + поточні параметри│
+└──────────────┬─────────────┘   │ • TF-IDF + 4-gram Cosine Sim    │  └─────────────────────────┘
+               │                 │ • Whitelist: e-construction,    │
+               │                 │   budstandart, dbn.co.ua        │
+               ▼                 └────────┬───────────────┬────────┘
+┌────────────────────────────┐            │               │
+│ REACT АУДИТ ОБМЕЖЕНЬ ДБН   │◄───────────┘               ▼
+│ evaluate_compliance()      │                   ┌─────────────────────────────────┐
+│ Формує FireSafetyReport    │                   │ ГЕНЕРАЦІЯ ВІДПОВІДІ ЧЕРЕЗ LLM   │
+└──────────────┬─────────────┘                   │ Gemini 3.5 Flash / OpenRouter   │
+               │                                 │ (Чанки PDF + Ім'я + Об'єкт)     │
+               ▼                                 └────────────────┬────────────────┘
+┌─────────────────────────────────────────────────────────┐       │
+│ ВИВІД ТА ЛОГУВАННЯ:                                     │       │
+│  1. Telegram-звіт (🟢 PASSED / 🔴 FAILED з посиланнями) │◄──────┘
+│  2. Консоль сервера: кольоровий ReAct Trace (colorama)  │
+│  3. SQLite: таблиця inspection_logs (токени та $ USD)   │
+└─────────────────────────────────────────────────────────┘
+```
+
+---
+
 ## 📁 Структура файлів проєкту
 
 ```text
