@@ -85,13 +85,14 @@ async def reset_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def dbn_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Команда /dbn — виводить перелік нормативних документів ДБН, індексованих у гібридному RAG."""
+    """Команда /dbn — переіндексовує папку data/dbn_docs/ і виводить перелік нормативних документів ДБН у RAG."""
     if not update.message:
         return
-    docs = get_rag_engine().list_indexed_documents()
-    lines = ["📚 **Нормативні документи ДБН у базі знань RAG:**\n"]
+    docs = get_rag_engine().reindex()
+    lines = ["📚 **Нормативні документи ДБН у базі знань RAG (оновлено):**\n"]
     for idx, d in enumerate(docs, start=1):
-        lines.append(f"{idx}. **{d['doc_title']}** _(правил у індексі: {d['rules_count']})_")
+        unit = "стор." if d["doc_file"].lower().endswith(".pdf") else "правил"
+        lines.append(f"{idx}. **{d['doc_title']}** _({d['rules_count']} {unit})_")
     await update.message.reply_text("\n".join(lines), parse_mode="Markdown")
 
 

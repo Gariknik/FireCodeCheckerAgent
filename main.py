@@ -119,6 +119,11 @@ def parse_args() -> argparse.Namespace:
         help="Виконати перевірку одного запиту і вивести у консоль тільки ReAct Trace",
     )
     parser.add_argument(
+        "--reindex",
+        action="store_true",
+        help="Пересканувати папку data/dbn_docs/ (усі .pdf та .md файли) та оновити RAG-індекс у SQLite",
+    )
+    parser.add_argument(
         "--logs",
         action="store_true",
         help="Вивести у консоль журнал перевірок та статистику з бази даних SQLite",
@@ -162,6 +167,13 @@ if __name__ == "__main__":
             message_text=args.query,
             print_trace=True,
         )
+    elif args.reindex:
+        init_db()
+        docs = get_rag_engine().reindex()
+        print(f"{Style.BOLD}{Style.GREEN}✅ RAG-індекс успішно оновлено! Знайдено документів: {len(docs)}{Style.RESET}")
+        for idx, d in enumerate(docs, start=1):
+            unit = "стор." if d["doc_file"].lower().endswith(".pdf") else "правил"
+            print(f"  {idx}. {Style.BOLD}{d['doc_title']}{Style.RESET} ({d['rules_count']} {unit})")
     elif args.logs:
         show_logs_in_console(
             limit=args.limit,

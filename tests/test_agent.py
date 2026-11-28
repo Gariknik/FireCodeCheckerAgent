@@ -161,11 +161,13 @@ class TestFireCodeCheckerAgent(unittest.TestCase):
         rag = get_rag_engine()
         docs = rag.list_indexed_documents()
         doc_files = {d["doc_file"] for d in docs}
-        self.assertIn("dbn_v_1_1_7_2016.md", doc_files)
-        self.assertIn("dbn_v_2_5_56_2014.md", doc_files)
-        self.assertIn("dbn_v_2_2_9_2018.md", doc_files)
-        self.assertIn("dbn_v_2_2_15_2019.md", doc_files)
-        self.assertIn("dbn_b_2_2_12_2019.md", doc_files)
+        self.assertIn("ДБН В1.1.7.pdf", doc_files)
+        self.assertIn("ДБН В.2.2_9_2018.pdf", doc_files)
+        self.assertIn("ДБН В.2.2_15_2019.pdf", doc_files)
+        self.assertIn("ДБН Б.2.2_12_2019.pdf", doc_files)
+        self.assertTrue(any("2.5-56" in f for f in doc_files))
+        self.assertTrue(any("54-14" in f for f in doc_files))
+        self.assertTrue(any("54-4" in f for f in doc_files))
 
         # Пошук по ДБН В.2.5-56:2014 (АСПГ)
         res_aspg = search_fire_code_web("автоматичне пожежогасіння АСПГ склад")
