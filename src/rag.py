@@ -71,8 +71,58 @@ class DBNHybridRAG:
         self.docs_dir = docs_dir
         self.db_path = db_path
         self.chunks: List[Dict[str, Any]] = []
+        self.pdf_files_info: List[Dict[str, Any]] = []
         self.idf: Dict[str, float] = {}
         self._load_and_index_documents()
+
+    def _parse_pdf_files(self) -> List[Dict[str, Any]]:
+        """
+        Сканує PDF-файли ДБН у data/dbn_docs/*.pdf через pypdf.
+        Зберігає метадані PDF (назву та кількість сторінок), а за наявності текстового шару — індексує пункти ДБН.
+        """
+        pdf_chunks: List[Dict[str, Any]] = []
+        self.pdf_files_info = []
+        if not self.docs_dir.exists():
+            return pdf_chunks
+
+        try:
+            from pypdf import PdfReader
+        except ImportError:
+            return pdf_chunks
+
+        for pdf_path in sorted(self.docs_dir.glob("*.pdf")):
+            try:
+                reader = PdfReader(str(pdf_path))
+                num_pages = len(reader.pages)
+                extracted_pages = 0
+                for page_idx, page in enumerate(reader.pages, start=1):
+                    page_text = (page.extract_text() or "").strip()
+                    if page_text:
+                        extracted_pages += 1
+                        # Розбиваємо сторінку з текстовим шаром на абзаци/пункти
+                        for match in re.finditer(r"(?:^|\n)(\d+\.\d+(?:\.\d+)?)\s+([^\n]{40,400})", page_text):
+                            p_code, p_text = match.group(1), match.group(2).strip()
+                            pdf_chunks.append(
+                                {
+                                    "doc_file": pdf_path.name,
+                                    "doc_title": f"{pdf_path.stem} (PDF, {num_pages} стор.)",
+                                    "dbn_code": f"{pdf_path.stem} п. {p_code} (стор. {page_idx})",
+                                    "rule_text": p_text,
+                                    "source_url": "https://e-construction.gov.ua",
+                                    "keywords": [w for w in re.findall(r"[а-яіїєґa-z0-9]{4,}", p_text.lower())[:8]],
+                                }
+                            )
+                self.pdf_files_info.append(
+                    {
+                        "doc_file": pdf_path.name,
+                        "doc_title": f"📄 PDF-оригінал: {pdf_path.name} ({num_pages} стор.)",
+                        "pages_count": num_pages,
+                        "text_pages": extracted_pages,
+                    }
+                )
+            except Exception:
+                pass
+        return pdf_chunks
 
     def _parse_markdown_files(self) -> List[Dict[str, Any]]:
         parsed_chunks: List[Dict[str, Any]] = []
@@ -122,7 +172,7 @@ class DBNHybridRAG:
         return parsed_chunks
 
     def _load_and_index_documents(self) -> None:
-        raw_chunks = self._parse_markdown_files()
+        raw_chunks = self._parse_markdown_files() + self._parse_pdf_files()
         if not raw_chunks:
             return
 
@@ -251,7 +301,7 @@ class DBNHybridRAG:
         ]
 
     def list_indexed_documents(self) -> List[Dict[str, Any]]:
-        """Повертає перелік індексованих нормативних документів ДБН та кількість правил у кожному."""
+        """Повертає перелік індексованих нормативних документів ДБН (Markdown + PDF) та кількість правил."""
         docs_summary: Dict[str, Dict[str, Any]] = {}
         for ch in self.chunks:
             doc_file = ch["doc_file"]
@@ -262,6 +312,13 @@ class DBNHybridRAG:
                     "rules_count": 0,
                 }
             docs_summary[doc_file]["rules_count"] += 1
+        for pdf_info in self.pdf_files_info:
+            if pdf_info["doc_file"] not in docs_summary:
+                docs_summary[pdf_info["doc_file"]] = {
+                    "doc_file": pdf_info["doc_file"],
+                    "doc_title": pdf_info["doc_title"],
+                    "rules_count": pdf_info["pages_count"],
+                }
         return list(docs_summary.values())
 
 
