@@ -969,8 +969,7 @@ class FireCodeCheckerAgent:
             if detailed_mode:
                 short_answer = f"Розгорнутий зміст **Пункту {top.clause} {top.doc_code}**: {top.rule_text}"
             else:
-                first_sentence = re.split(r"(?<=[.!?])\s+", top.rule_text.strip())[0]
-                short_answer = f"Відповідно до **Пункту {top.clause} {top.doc_code}**: {first_sentence}"
+                short_answer = f"Відповідно до **Пункту {top.clause} {top.doc_code}**: {top.rule_text}"
         else:
             short_answer = "За вашим запитом у базі ДБН/ДСТУ точних норм не знайдено. Уточніть, будь ласка, параметр або назву документа."
 
