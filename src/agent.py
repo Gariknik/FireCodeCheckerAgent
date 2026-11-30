@@ -953,15 +953,46 @@ class FireCodeCheckerAgent:
         - якщо користувач запитав «що в цьому пункті?» або «приведи повністю пункт X.Y»: розгорнута відповідь із повним змістом пункту.
         """
         detailed_mode = self.is_clause_expansion_request(question)
-        chat_hist = get_chat_history(chat_id, limit=6, db_path=self.db_path)
-        llm_summary, selected_indices = self._generate_llm_rag_answer(
-            user_name=user_name,
-            question=question,
-            rag_hits=rag_hits,
-            saved_ctx=saved_ctx,
-            chat_history=chat_hist,
-            detailed_mode=detailed_mode,
+        req_clause_match = re.search(
+            r"(?:пункт|п\.)\s*([а-яіїєґa-z]?\d+(?:\.\d+){1,4})(?![.\d])",
+            question.lower(),
         )
+        requested_clause = req_clause_match.group(1) if req_clause_match else None
+
+        if requested_clause:
+            exact_hits = [
+                h for h in rag_hits
+                if re.search(rf"(?:^|\s){re.escape(requested_clause)}(?!\.\d|\d)", parse_clause_and_doc(h["dbn_code"])[0].lower())
+            ]
+            if exact_hits:
+                rag_hits = exact_hits + [h for h in rag_hits if h not in exact_hits]
+            elif detailed_mode:
+                return NormativeConsultationOutput(
+                    question=question,
+                    short_answer=(
+                        f"Пункт **{requested_clause}** не знайдено серед текстових положень зазначеного документа у базі RAG. "
+                        f"Перевірте, будь ласка, правильність номера пункту або назву ДБН / ДСТУ."
+                    ),
+                    citations=[],
+                    show_full_clause_text=False,
+                    user_name=user_name,
+                    active_room_name=saved_ctx.get("room_name"),
+                    active_room_area=saved_ctx.get("area_sqm"),
+                )
+
+        chat_hist = get_chat_history(chat_id, limit=6, db_path=self.db_path)
+        if detailed_mode and requested_clause:
+            llm_summary = None
+            selected_indices = [0]
+        else:
+            llm_summary, selected_indices = self._generate_llm_rag_answer(
+                user_name=user_name,
+                question=question,
+                rag_hits=rag_hits,
+                saved_ctx=saved_ctx,
+                chat_history=chat_hist,
+                detailed_mode=detailed_mode,
+            )
 
         citations: List[NormativeCitationItem] = []
         chosen_hits = [rag_hits[i] for i in selected_indices if 0 <= i < len(rag_hits)]

@@ -153,7 +153,7 @@ class NormativeConsultationOutput(BaseModel):
             citations_lines.append(
                 f"{idx}. **{clause_label}** — 🔗 [Відкрити документ]({c.source_url})"
             )
-        citations_block = "\n".join(citations_lines)
+        citations_block = "\n".join(citations_lines) if citations_lines else "—"
 
         return (
             f"📘 **НОРМАТИВНА ДОВІДКА ЗА ДБН / ДСТУ**\n\n"
