@@ -798,11 +798,11 @@ class FireCodeCheckerAgent:
            глибоко обґрунтований інженерний висновок із точними числовими критеріями, умовами застосування та винятками.
         """
         if os.getenv("DISABLE_LIVE_LLM") == "1" or not self._has_live_llm_keys():
-            return None, list(range(min(3, len(rag_hits))))
+            return None, list(range(min(2, len(rag_hits))))
 
         candidates = rag_hits[:12]
         rag_context_block = "\n\n".join(
-            f"[{idx}] {h['dbn_code']}: {h['rule_text']} (Джерело: {h['source_url']})"
+            f"ID={idx} | {h['dbn_code']}: {h['rule_text']} (Джерело: {h['source_url']})"
             for idx, h in enumerate(candidates, start=1)
         )
         history_block = "\n".join(
@@ -814,15 +814,17 @@ class FireCodeCheckerAgent:
             "(ДБН В.1.1-7:2016, ДБН В.2.5-56:2014, ДБН В.2.2-9:2018, ДБН В.2.2-15:2019, ДБН Б.2.2-12:2019, "
             "ДСТУ CEN/TS 54-14:2021, ДСТУ EN 54-4:2003).\n"
             "Ваше завдання:\n"
-            "1. Проаналізувати надані фрагменти RAG [1]..[N] та відібрати 2–4 НАЙБІЛЬШ ТОЧНІ Й РЕЛЕВАНТНІ пункти, "
-            "які прямо відповідають на запитання користувача (ігноруйте нерелевантні фрагменти).\n"
-            "2. Сформулювати вичерпний, інженерно обґрунтований висновок українською мовою (3–6 речень), який містить:\n"
-            "   - **Пряму відповідь та точні числові значення** (метри, секунди, години, м², ступені вогнестійкості І–V, класи вогнестійкості EI/REI, категорії А/Б/В/Г/Д);\n"
-            "   - **Умови застосування та інженерне обґрунтування** (залежність норми від площі, поверховості/умовної висоти, кількості людей чи ступеня вогнестійкості, а також можливі нормативні винятки або випадки послаблення/посилення вимог);\n"
-            "   - **Точні посилання прямо в тексті** у форматі: «відповідно до Пункту [номер пункту] [шифр ДБН/ДСТУ]».\n"
+            "1. Проаналізувати надані фрагменти RAG (ID=1..N) та відібрати ТІЛЬКИ 1 або 2 НАЙБІЛЬШ ТОЧНІ пункти, "
+            "які прямо відповідають на поставлене запитання. СУВОРО ЗАБОРОНЕНО додавати побічні або загальні пункти "
+            "«для обсягу» (якщо питання про кабель — цитуйте лише пункти про кабель, не додавайте пункти про типи СО1–СО3 чи пуск інших систем!).\n"
+            "2. Сформулювати лаконічний, чіткий та обґрунтований інженерний висновок українською мовою (2–3 речення, без «води» і повторів), який містить:\n"
+            "   - **Пряму відповідь та конкретні нормативні параметри/класи** (наприклад, PH 30, PH 120, REI, метри, години, м², категорії);\n"
+            "   - **Ключову умову застосування**;\n"
+            "   - **Точне посилання в тексті** у форматі: «відповідно до Пункту [номер пункту] [шифр ДБН/ДСТУ]».\n"
             "СУВОРІ ПРАВИЛА:\n"
-            "- НЕ вітайтеся («Вітаю», «Привіт») і не пишіть вступних загальних фраз — одразу переходьте до нормативної суті.\n"
-            "- Наприкінці відповіді обов'язково додайте окремий рядок у форматі: `SELECTED_IDS: 1, 3, 5` (де вкажіть номери 2–4 використаних фрагментів [1]..[N] у порядку їх важливості)."
+            "- НЕ вітайтеся («Вітаю», «Привіт») і не пишіть вступних загальних фраз — одразу давайте суть.\n"
+            "- КАТЕГОРИЧНО ЗАБОРОНЕНО писати в тексті висновку внутрішні номери фрагментів типу `[1]`, `[10]`, `ID=10` або числа після року стандарту!\n"
+            "- Наприкінці відповіді обов'язково додайте окремий рядок: `SELECTED_IDS: 1, 2` (вкажіть 1 або максимум 2 ID використаних фрагментів)."
         )
         user_prompt = (
             f"Контекст попередніх повідомлень:\n{history_block}\n\n"
@@ -872,7 +874,7 @@ class FireCodeCheckerAgent:
                 pass
 
         if not raw_llm_text:
-            return None, list(range(min(3, len(candidates))))
+            return None, list(range(min(2, len(candidates))))
 
         selected_indices: List[int] = []
         id_match = re.search(r"SELECTED_IDS\s*:\s*([0-9,\s]+)", raw_llm_text, flags=re.IGNORECASE)
@@ -883,10 +885,15 @@ class FireCodeCheckerAgent:
                     selected_indices.append(idx0)
             raw_llm_text = re.sub(r"\n*`?SELECTED_IDS\s*:[^\n]+`?", "", raw_llm_text, flags=re.IGNORECASE).strip()
 
-        if not selected_indices:
-            selected_indices = list(range(min(3, len(candidates))))
+        # Очищуємо випадкові внутрішні індекси кандидатів типу "[10]", "ID=10" або ":2021 10."
+        raw_llm_text = re.sub(r"\s*\[(?:ID=)?\d{1,2}\]", "", raw_llm_text)
+        raw_llm_text = re.sub(r"\s*\(ID=\d{1,2}\)", "", raw_llm_text)
+        raw_llm_text = re.sub(r"(:\d{4})\s+\d{1,2}(?=[.,;\s]|$)", r"\1", raw_llm_text)
 
-        return raw_llm_text, selected_indices[:4]
+        if not selected_indices:
+            selected_indices = list(range(min(2, len(candidates))))
+
+        return raw_llm_text, selected_indices[:2]
 
     def format_freeform_normative_response(
         self,
@@ -909,7 +916,7 @@ class FireCodeCheckerAgent:
         citations: List[NormativeCitationItem] = []
         chosen_hits = [rag_hits[i] for i in selected_indices if 0 <= i < len(rag_hits)]
         if not chosen_hits:
-            chosen_hits = rag_hits[:3]
+            chosen_hits = rag_hits[:2]
 
         for hit in chosen_hits:
             clause, doc_code = parse_clause_and_doc(hit["dbn_code"])
@@ -925,10 +932,8 @@ class FireCodeCheckerAgent:
         if llm_summary:
             short_answer = llm_summary
         elif citations:
-            parts = []
-            for idx, c in enumerate(citations[:3], start=1):
-                parts.append(f"Відповідно до **Пункту {c.clause} {c.doc_code}**: {c.rule_text}")
-            short_answer = " ".join(parts)
+            top = citations[0]
+            short_answer = f"Відповідно до **Пункту {top.clause} {top.doc_code}**: {top.rule_text}"
         else:
             short_answer = "За вашим запитом у базі ДБН/ДСТУ точних норм не знайдено. Уточніть, будь ласка, параметр або назву документа."
 
