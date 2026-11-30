@@ -3,10 +3,17 @@ import os
 import re
 import sys
 import logging
+from typing import Optional
 from dotenv import load_dotenv
-from telegram import Update
+from telegram import (
+    Update,
+    BotCommand,
+    MenuButtonCommands,
+    ReplyKeyboardMarkup,
+    KeyboardButton,
+)
 from telegram.error import BadRequest
-from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, ContextTypes, filters
+from telegram.ext import Application, ApplicationBuilder, CommandHandler, MessageHandler, ContextTypes, filters
 
 from src.agent import FireCodeCheckerAgent
 from src.rag import get_rag_engine
@@ -50,8 +57,50 @@ FIELD_LABELS_UA = {
     "fire_road_width_m": "Ширина пожежного проїзду (м)",
 }
 
+BOT_COMMANDS = [
+    BotCommand("start", "🏗 Привітання, інструкція та меню"),
+    BotCommand("dbn", "📚 Перелік нормативних документів ДБН та ДСТУ в базі RAG"),
+    BotCommand("memory", "🧠 Пам'ять діалогу та параметри поточного об'єкта"),
+    BotCommand("reset", "🔄 Очистити контекст поточного об'єкта"),
+    BotCommand("logs", "📊 Останні результати аудитів із бази SQLite"),
+]
 
-async def safe_reply_text(update: Update, text: str) -> None:
+BTN_DBN = "📚 База ДБН / ДСТУ"
+BTN_MEMORY = "🧠 Пам'ять об'єкта"
+BTN_RESET = "🔄 Очистити об'єкт"
+BTN_LOGS = "📊 Журнал перевірок"
+BTN_HELP = "ℹ️ Інструкція"
+
+
+def get_main_menu_keyboard() -> ReplyKeyboardMarkup:
+    """Повертає зручну постійну панель-меню з основними командами внизу екрана Telegram."""
+    keyboard = [
+        [KeyboardButton(BTN_DBN), KeyboardButton(BTN_MEMORY)],
+        [KeyboardButton(BTN_RESET), KeyboardButton(BTN_LOGS)],
+        [KeyboardButton(BTN_HELP)],
+    ]
+    return ReplyKeyboardMarkup(
+        keyboard,
+        resize_keyboard=True,
+        is_persistent=True,
+        input_field_placeholder="Запитайте норму ДБН/ДСТУ або виберіть команду...",
+    )
+
+
+async def setup_bot_commands_menu(app: Application) -> None:
+    """Реєструє офіційне спливаюче меню команд Telegram (кнопка 'Меню' / '/' біля поля вводу)."""
+    try:
+        await app.bot.set_my_commands(BOT_COMMANDS)
+        await app.bot.set_chat_menu_button(menu_button=MenuButtonCommands())
+    except Exception as exc:
+        logging.warning("Не вдалося зареєструвати меню команд Telegram: %s", exc)
+
+
+async def safe_reply_text(
+    update: Update,
+    text: str,
+    reply_markup: Optional[ReplyKeyboardMarkup] = None,
+) -> None:
     """
     Безпечна відправка повідомлення в Telegram:
     - автоматично розбиває довгі повідомлення (> 3800 символів) на частини за межами речень/рядків,
@@ -83,6 +132,7 @@ async def safe_reply_text(update: Update, text: str) -> None:
             parts.append(remaining[:split_pos].strip())
             remaining = remaining[split_pos:].strip()
 
+    markup = reply_markup or get_main_menu_keyboard()
     for part in parts:
         if not part:
             continue
@@ -92,12 +142,14 @@ async def safe_reply_text(update: Update, text: str) -> None:
                 tg_md_text,
                 parse_mode="Markdown",
                 disable_web_page_preview=True,
+                reply_markup=markup,
             )
         except BadRequest:
             clean_plain = part.replace(r"\_", "_").replace("**", "")
             await update.message.reply_text(
                 clean_plain,
                 disable_web_page_preview=True,
+                reply_markup=markup,
             )
 
 
@@ -204,21 +256,21 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         return
 
     user_text = update.message.text.strip()
-    # Перехоплюємо команди, навіть якщо користувач ввів їх через зворотний слеш (\start, \dbn) або з пробілом
+    # Перехоплюємо натискання кнопок головного меню або текстові команди (/start, \start, /dbn тощо)
     normalized_cmd = user_text.lower().lstrip("/\\").split()[0] if user_text.startswith(("/", "\\")) else ""
-    if normalized_cmd == "start":
+    if normalized_cmd in {"start", "help", "menu"} or user_text == BTN_HELP:
         await start_cmd(update, context)
         return
-    if normalized_cmd == "dbn":
+    if normalized_cmd == "dbn" or user_text == BTN_DBN:
         await dbn_cmd(update, context)
         return
-    if normalized_cmd == "memory":
+    if normalized_cmd == "memory" or user_text == BTN_MEMORY:
         await memory_cmd(update, context)
         return
-    if normalized_cmd == "reset":
+    if normalized_cmd == "reset" or user_text == BTN_RESET:
         await reset_cmd(update, context)
         return
-    if normalized_cmd == "logs":
+    if normalized_cmd == "logs" or user_text == BTN_LOGS:
         await logs_cmd(update, context)
         return
 
@@ -252,9 +304,14 @@ def run_telegram_bot() -> None:
         raise RuntimeError(
             "TELEGRAM_BOT_TOKEN не налаштовано у .env. Вкажіть дійсний токен Telegram-бота."
         )
-    app = ApplicationBuilder().token(token).build()
+    app = (
+        ApplicationBuilder()
+        .token(token)
+        .post_init(setup_bot_commands_menu)
+        .build()
+    )
     app.add_error_handler(error_handler)
-    app.add_handler(CommandHandler("start", start_cmd))
+    app.add_handler(CommandHandler(["start", "help", "menu"], start_cmd))
     app.add_handler(CommandHandler("memory", memory_cmd))
     app.add_handler(CommandHandler("reset", reset_cmd))
     app.add_handler(CommandHandler("dbn", dbn_cmd))

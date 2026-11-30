@@ -560,6 +560,35 @@ class TestFireCodeCheckerAgent(unittest.TestCase):
                 await handle_message(update, context)
                 self.assertIn("Нормативні документи ДБН та ДСТУ", update.message.reply_text.call_args[0][0])
 
+                # 6в. Перевірка кнопок інтерактивного меню (ReplyKeyboardMarkup)
+                from src.bot import BTN_DBN, BTN_MEMORY, BTN_RESET, BTN_HELP, setup_bot_commands_menu
+                update.message.reply_text.reset_mock()
+                update.message.text = BTN_DBN
+                await handle_message(update, context)
+                self.assertIn("Нормативні документи ДБН та ДСТУ", update.message.reply_text.call_args[0][0])
+
+                update.message.reply_text.reset_mock()
+                update.message.text = BTN_MEMORY
+                await handle_message(update, context)
+                self.assertIn("Пам'ять сесії", update.message.reply_text.call_args[0][0])
+
+                update.message.reply_text.reset_mock()
+                update.message.text = BTN_RESET
+                await handle_message(update, context)
+                self.assertIn("Контекст поточного приміщення очищено", update.message.reply_text.call_args[0][0])
+
+                update.message.reply_text.reset_mock()
+                update.message.text = BTN_HELP
+                await handle_message(update, context)
+                self.assertIn("Будівельний AI Експерт", update.message.reply_text.call_args[0][0])
+
+                mock_app = MagicMock()
+                mock_app.bot.set_my_commands = AsyncMock()
+                mock_app.bot.set_chat_menu_button = AsyncMock()
+                await setup_bot_commands_menu(mock_app)
+                self.assertTrue(mock_app.bot.set_my_commands.called)
+                self.assertTrue(mock_app.bot.set_chat_menu_button.called)
+
                 # 7. Перевірка fallback у safe_reply_text при BadRequest (збереження '_' в URL!)
                 update.message.reply_text.reset_mock()
                 update.message.reply_text.side_effect = [BadRequest("Can't parse entities"), None]
