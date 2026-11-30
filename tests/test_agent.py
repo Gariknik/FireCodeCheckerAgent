@@ -580,8 +580,18 @@ class TestFireCodeCheckerAgent(unittest.TestCase):
         asyncio.run(_run_all_commands())
 
     def test_synonym_expansion_and_contextual_followup_query_stitching(self) -> None:
-        """Перевіряє розширення побутових термінів синонімами ДБН та склеювання уточнюючих питань з історією діалогу."""
-        from src.rag import expand_query_with_dbn_synonyms
+        """Перевіряє розширення побутових термінів синонімами ДБН, семантичне розбиття на чанки та склеювання уточнюючих питань."""
+        from src.rag import expand_query_with_dbn_synonyms, get_rag_engine
+
+        rag = get_rag_engine()
+        # Жоден чанк у базі не повинен мати код типу 'стор. 40.3' без номера пункту, таблиці, розділу або додатка
+        bad_codes = [
+            c["dbn_code"]
+            for c in rag.chunks
+            if "стор." in c["dbn_code"]
+            and not any(tag in c["dbn_code"] for tag in ("п.", "Пункт", "Таблиця", "Розділ", "Додаток"))
+        ]
+        self.assertEqual(bad_codes, [])
 
         expanded = expand_query_with_dbn_synonyms("Які вимоги до датчиків диму та батареї живлення?")
         self.assertIn("пожежний сповіщувач", expanded)

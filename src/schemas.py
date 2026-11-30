@@ -11,9 +11,10 @@ def parse_clause_and_doc(raw_dbn_code: str) -> Tuple[str, str]:
     """
     cleaned = re.sub(r"\s*#\d+$", "", raw_dbn_code.strip())
     cleaned = re.sub(r"\s*\(стор\.\s*[\d\-]+\)", "", cleaned).strip()
+    cleaned = re.sub(r"\s*\(ч\.\s*\d+\)", "", cleaned).strip()
 
     m = re.match(
-        r"^(ДБН\s+[^\s]+|ДСТУ(?:\s+CEN/TS|\s+EN)?\s+[^\s]+)\s+(?:п\.|пункт|Пункт|Таблиця|таблиця|Розділ)?\s*(.+)$",
+        r"^(ДБН\s+[^\s]+|ДСТУ(?:\s+CEN/TS|\s+EN)?\s+[^\s]+)\s+(?:п\.|пункт|Пункт)?\s*(.+)$",
         cleaned,
         flags=re.IGNORECASE,
     )
@@ -140,10 +141,14 @@ class NormativeConsultationOutput(BaseModel):
         citations_lines = []
         for idx, c in enumerate(self.citations, start=1):
             safe_rule = _escape_md_body(c.rule_text)
+            if c.clause.lower().startswith(("таблиця", "розділ", "додаток")):
+                clause_label = f"{c.clause} {c.doc_code}"
+            else:
+                clause_label = f"Пункт {c.clause} {c.doc_code}"
             citations_lines.append(
-                f"{idx}. **Пункт {c.clause} {c.doc_code}**:\n"
+                f"{idx}. **{clause_label}**:\n"
                 f"   «{safe_rule}»\n"
-                f"   🔗 Джерело: [Пункт {c.clause} {c.doc_code}]({c.source_url})"
+                f"   🔗 Джерело: [{clause_label}]({c.source_url})"
             )
         citations_block = "\n\n".join(citations_lines)
 

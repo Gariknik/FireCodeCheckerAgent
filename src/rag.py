@@ -545,6 +545,188 @@ class DBNHybridRAG:
             unique_chunks.append(ch)
         return unique_chunks
 
+    @staticmethod
+    def _extract_semantic_chunks_from_text_pdf(
+        pdf_filename: str,
+        short_code: str,
+        source_url: str,
+        reader: Any,
+        num_pages: int,
+    ) -> Tuple[int, List[Dict[str, Any]]]:
+        """
+        Семантичне розбиття текстових PDF (ДСТУ CEN/TS 54-14:2021, ДСТУ EN 54-4:2003 тощо) строго за пунктами,
+        підпунктами, таблицями та додатками (без розрізання речень чи слів на межі сторінок або по 350 символів).
+        """
+        extracted_pages = 0
+        start_page = 1
+        for idx, pg in enumerate(reader.pages, start=1):
+            txt = (pg.extract_text() or "").strip()
+            if txt:
+                extracted_pages += 1
+                if start_page == 1 and "1 СФЕРА ЗАСТОСУВАННЯ" in txt:
+                    start_page = idx
+
+        if extracted_pages == 0:
+            return 0, []
+
+        clauses: List[Tuple[int, str, str, str]] = []
+        cur_code: Optional[str] = None
+        cur_title = ""
+        cur_page = start_page
+        cur_lines: List[str] = []
+
+        for idx in range(start_page - 1, num_pages):
+            raw = (reader.pages[idx].extract_text() or "").strip()
+            if not raw:
+                continue
+            for line in raw.splitlines():
+                s = line.strip()
+                if (
+                    not s
+                    or s.startswith("about:blank")
+                    or re.match(r"^\d{2}\.\d{2}\.\d{2},\s*\d{2}:\d{2}\s+ДСТУ", s)
+                ):
+                    continue
+
+                m_sub = re.match(
+                    r"^([A-ZА-ЯІЇЄҐ]?\d+(?:\.\d+){1,4})\s+([A-ZА-ЯІЇЄҐ][A-ZА-ЯІЇЄҐа-яіїєґ0-9\s,\-’'()./]{1,140})$",
+                    s,
+                )
+                m_sec = re.match(
+                    r"^(\d{1,2})\s+([А-ЯІЇЄҐ][А-ЯІЇЄҐ\s,\-’']{3,90})$",
+                    s,
+                )
+                m_annex = re.match(
+                    r"^(ДОДАТОК\s+[A-ZА-ЯІЇЄҐ0-9]+)\s*(.*)$",
+                    s,
+                    flags=re.IGNORECASE,
+                )
+                m_tbl = re.match(
+                    r"^(Таблиця\s+[A-ZА-ЯІЇЄҐ]?\d+(?:\.\d+)?)\s*[-–—]\s*(.+)$",
+                    s,
+                )
+                chosen = m_sub or m_sec or m_annex or m_tbl
+                if chosen:
+                    if cur_code and cur_lines:
+                        body = re.sub(r"\s+", " ", " ".join(cur_lines)).strip()
+                        if len(cur_lines) >= 2 and len(body) >= 45:
+                            clauses.append((cur_page, cur_code, cur_title, body))
+                    cur_code = chosen.group(1).strip()
+                    if cur_code.upper().startswith("ДОДАТОК"):
+                        cur_code = "Додаток " + cur_code.split(None, 1)[1].upper()
+                    cur_title = chosen.group(2).strip().rstrip(".")
+                    cur_page = idx + 1
+                    cur_lines = [f"{cur_title}:"] if cur_title else []
+                else:
+                    if cur_code:
+                        cur_lines.append(s)
+
+        if cur_code and cur_lines:
+            body = re.sub(r"\s+", " ", " ".join(cur_lines)).strip()
+            if len(cur_lines) >= 2 and len(body) >= 45:
+                clauses.append((cur_page, cur_code, cur_title, body))
+
+        semantic_chunks: List[Dict[str, Any]] = []
+        seen_codes: set = set()
+
+        def _append_chunk(page_no: int, code_label: str, text_body: str) -> None:
+            clean_body = re.sub(r"\s+", " ", text_body).strip()
+            if len(clean_body) < 30:
+                return
+            if code_label.lower().startswith(("таблиця", "додаток", "розділ")):
+                base_code = f"{short_code} {code_label} (стор. {page_no})"
+            else:
+                base_code = f"{short_code} п. {code_label} (стор. {page_no})"
+            final_code = base_code
+            suffix = 2
+            while final_code in seen_codes:
+                final_code = f"{base_code} #{suffix}"
+                suffix += 1
+            seen_codes.add(final_code)
+            kws = [w for w in re.findall(r"[а-яіїєґa-z0-9]{4,}", clean_body.lower())[:14]]
+            semantic_chunks.append(
+                {
+                    "doc_file": pdf_filename,
+                    "doc_title": f"{short_code} ({num_pages} стор.)",
+                    "dbn_code": final_code,
+                    "rule_text": clean_body,
+                    "source_url": source_url,
+                    "keywords": kws,
+                    "is_curated": False,
+                }
+            )
+
+        for pg, code, title, body in clauses:
+            if len(body) <= 900:
+                _append_chunk(pg, code, body)
+            else:
+                sentences = re.split(r"(?<=[.!?])\s+(?=[А-ЯІЇЄҐA-Zа-яіїєґ0-9\-«\"])", body)
+                buf = ""
+                part = 1
+                for sent in sentences:
+                    if len(buf) + len(sent) + 1 <= 850:
+                        buf = f"{buf} {sent}".strip() if buf else sent
+                    else:
+                        if len(buf) >= 35:
+                            lbl = f"{code} (ч.{part})" if part > 1 else code
+                            _append_chunk(pg, lbl, buf)
+                            part += 1
+                        prefix = f"{title}: " if (title and not sent.startswith(title)) else ""
+                        buf = f"{prefix}{sent}"
+                        if len(buf) > 950:
+                            buf = buf[:950].rsplit(" ", 1)[0] + "."
+                if len(buf) >= 35:
+                    lbl = f"{code} (ч.{part})" if part > 1 else code
+                    _append_chunk(pg, lbl, buf)
+
+        return extracted_pages, semantic_chunks
+
+    @staticmethod
+    def _clean_and_normalize_chunks(chunks: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """
+        Очищує масив чанків від службових вступних реплік OCR ('Ось витяг...', 'На основі наданих сторінок...'),
+        нормалізує коди пунктів ('[Пункт Г.3.6 ...]' у тексті) та відсікає уривки без змісту.
+        """
+        cleaned_list: List[Dict[str, Any]] = []
+        intro_prefixes = (
+            "ось витяг",
+            "ось витягнуті",
+            "на основі наданих сторінок",
+            "згідно з наданими сторінками",
+            "згідно з наданим pdf",
+            "наданих сторінках (",
+        )
+        for ch in chunks:
+            text = re.sub(r"\s+", " ", ch.get("rule_text", "")).strip()
+            code = ch.get("dbn_code", "").strip()
+            if not text or len(text) < 25 or text.endswith(":"):
+                continue
+            if text.lower().startswith(intro_prefixes):
+                continue
+
+            # Якщо в rule_text залишився префікс '[Пункт Г.3.6 ...]', переносимо його номер у dbn_code
+            m_bracket = re.match(r"^\[(?:Пункт|Таблиця|Додаток|Розділ)\s+([^\]]+)\]\s*(.*)$", text)
+            if m_bracket:
+                tag_inside = m_bracket.group(1).strip()
+                rest_text = m_bracket.group(2).strip()
+                num_match = re.match(r"^([А-ЯІЇЄҐA-Z0-9.\-]+)\s+(.*)$", tag_inside)
+                if num_match:
+                    p_num = num_match.group(1).strip()
+                    p_title = num_match.group(2).strip()
+                    text = f"{p_title}. {rest_text}".strip(". ") if rest_text else p_title
+                    code = re.sub(r"стор\.\s*([\d\-]+)\s*\(ч\.\d+\)", rf"Пункт {p_num} (стор. \1)", code)
+                elif rest_text:
+                    text = rest_text
+
+            if len(text) < 25:
+                continue
+
+            updated = dict(ch)
+            updated["dbn_code"] = code
+            updated["rule_text"] = text
+            cleaned_list.append(updated)
+        return cleaned_list
+
     def _parse_pdf_files(self, force_reparse: bool = False, run_ocr_on_scanned: bool = False) -> List[Dict[str, Any]]:
         """
         Сканує всі PDF-файли ДБН/ДСТУ у data/dbn_docs/*.pdf через pypdf + Gemini OCR з кешуванням.
@@ -571,56 +753,26 @@ class DBNHybridRAG:
             ):
                 num_pages = cached["pages_count"]
                 extracted_pages = cached["text_pages"]
-                raw_pdf_chunks = cached_chunks
+                raw_pdf_chunks = self._clean_and_normalize_chunks(cached_chunks)
             else:
                 try:
                     from pypdf import PdfReader
                     reader = PdfReader(str(pdf_path))
                     num_pages = len(reader.pages)
-                    extracted_pages = 0
-                    raw_pdf_chunks = []
-
-                    for page_idx, page in enumerate(reader.pages, start=1):
-                        page_text = (page.extract_text() or "").strip()
-                        if page_text:
-                            extracted_pages += 1
-                            matches = list(re.finditer(r"(?:^|\n)\s*(\d+\.\d+(?:\.\d+)?)\s+([^\n]{30,500})", page_text))
-                            if matches:
-                                for match in matches:
-                                    p_code, p_text = match.group(1), match.group(2).strip()
-                                    raw_pdf_chunks.append(
-                                        {
-                                            "doc_file": pdf_path.name,
-                                            "doc_title": f"{short_code} ({num_pages} стор.)",
-                                            "dbn_code": f"{short_code} п. {p_code} (стор. {page_idx})",
-                                            "rule_text": p_text,
-                                            "source_url": source_url,
-                                            "keywords": [w for w in re.findall(r"[а-яіїєґa-z0-9]{4,}", p_text.lower())[:10]],
-                                            "is_curated": False,
-                                        }
-                                    )
-                            else:
-                                clean_page = re.sub(r"\s+", " ", page_text)
-                                for chunk_no, start in enumerate(range(0, len(clean_page), 350), start=1):
-                                    snippet = clean_page[start:start + 400].strip()
-                                    if len(snippet) >= 40:
-                                        raw_pdf_chunks.append(
-                                            {
-                                                "doc_file": pdf_path.name,
-                                                "doc_title": f"{short_code} ({num_pages} стор.)",
-                                                "dbn_code": f"{short_code} стор. {page_idx}.{chunk_no}",
-                                                "rule_text": snippet,
-                                                "source_url": source_url,
-                                                "keywords": [w for w in re.findall(r"[а-яіїєґa-z0-9]{4,}", snippet.lower())[:10]],
-                                                "is_curated": False,
-                                            }
-                                        )
+                    extracted_pages, raw_pdf_chunks = self._extract_semantic_chunks_from_text_pdf(
+                        pdf_filename=pdf_path.name,
+                        short_code=short_code,
+                        source_url=source_url,
+                        reader=reader,
+                        num_pages=num_pages,
+                    )
 
                     # Якщо PDF є сканом без текстового шару і увімкнено OCR — розпізнаємо всі сторінки через Gemini
                     if extracted_pages == 0 and run_ocr_on_scanned:
                         raw_pdf_chunks = self._run_gemini_ocr_on_pdf(pdf_path, reader, num_pages)
                         extracted_pages = num_pages if raw_pdf_chunks else 0
 
+                    raw_pdf_chunks = self._clean_and_normalize_chunks(raw_pdf_chunks)
                     self._save_pdf_cache_entry(
                         doc_file=pdf_path.name,
                         file_size=stat.st_size,
@@ -702,10 +854,7 @@ class DBNHybridRAG:
             try:
                 with conn:
                     conn.execute(CREATE_RAG_TABLE_SQL)
-                    cur = conn.execute("SELECT COUNT(*) FROM rag_chunks")
-                    existing_count = cur.fetchone()[0]
-                    if existing_count == len(self.chunks):
-                        return
+                    conn.execute("DELETE FROM rag_chunks")
                     rows_to_insert = [
                         (
                             ch["doc_file"],
