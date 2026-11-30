@@ -778,13 +778,10 @@ class FireCodeCheckerAgent:
         is_short_followup = (
             self.is_clause_expansion_request(cleaned)
             or (
-                len(cleaned) < 75
-                and (
-                    re.search(
-                        r"^(?:а\s+якщо|а\s+для|а\s+скільки|а\s+в\s+|а\s+у\s+|а\s+при|а\s+яка|а\s+який|а\s+які|чи\s+обов['’]язков|чи\s+можна|чи\s+допускається|і\s+для|та\s+для|якщо\s+висота|якщо\s+площа|для\s+категорії|що\s+в\s+цьому)",
-                        lower,
-                    )
-                    or len(cleaned.split()) <= 5
+                len(cleaned) < 55
+                and re.search(
+                    r"^(?:а\s+якщо|а\s+для|а\s+скільки|а\s+в\s+|а\s+у\s+|а\s+при|а\s+яка|а\s+який|а\s+які|чи\s+обов['’]язков|чи\s+можна|чи\s+допускається|і\s+для|та\s+для|якщо\s+висота|якщо\s+площа|для\s+категорії|що\s+в\s+цьому)",
+                    lower,
                 )
             )
         )
@@ -792,10 +789,13 @@ class FireCodeCheckerAgent:
             return cleaned
 
         history = get_chat_history(chat_id, limit=6, db_path=self.db_path)
+        greeting_words = {"привіт", "вітаю", "добрий день", "доброго дня", "хей", "привіт!", "/start", r"\start"}
         prev_user_messages = [
             m["content"].strip()
             for m in history
-            if m.get("role") == "user" and m.get("content", "").strip() != cleaned
+            if m.get("role") == "user"
+            and m.get("content", "").strip() != cleaned
+            and m.get("content", "").strip().lower() not in greeting_words
         ]
         if prev_user_messages:
             last_prev = prev_user_messages[-1]
@@ -863,8 +863,12 @@ class FireCodeCheckerAgent:
 
         if self.gemini_key and self.gemini_key != "YOUR_GEMINI_KEY":
             from google import genai
-            client = genai.Client(api_key=self.gemini_key)
-            for gemini_model in (MODEL_RAG_REASONER, MODEL_EXTRACTOR):
+            from google.genai import types
+            client = genai.Client(
+                api_key=self.gemini_key,
+                http_options=types.HttpOptions(timeout=7000),
+            )
+            for gemini_model in (MODEL_EXTRACTOR, MODEL_RAG_REASONER):
                 try:
                     resp = client.models.generate_content(
                         model=gemini_model,

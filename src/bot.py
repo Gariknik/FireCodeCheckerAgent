@@ -1,3 +1,4 @@
+import asyncio
 import os
 import re
 import sys
@@ -196,7 +197,8 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     chat_id = update.message.chat_id
     first_name = update.effective_user.first_name if update.effective_user else None
 
-    result = agent.handle_conversation(
+    result = await asyncio.to_thread(
+        agent.handle_conversation,
         chat_id=chat_id,
         message_text=user_text,
         telegram_first_name=first_name,
