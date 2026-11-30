@@ -446,11 +446,11 @@ class TestFireCodeCheckerAgent(unittest.TestCase):
         hits_54_4 = search_fire_code_web("час роботи від акумуляторної батареї резервне живлення 24 години 72 години 54-4")
         self.assertTrue(any("54-4" in h["dbn_code"] for h in hits_54_4))
 
-        # Перевірка виклику LLM-генерації у handle_conversation за допомогою mock
+        # Перевірка виклику LLM-генерації та реранкінгу у handle_conversation за допомогою mock
         with patch.object(
             self.agent,
             "_generate_llm_rag_answer",
-            return_value="Експертна LLM-відповідь за ДБН В.2.5-56:2014 п. 11.3.1.4",
+            return_value=("Експертна LLM-відповідь за ДБН В.2.5-56:2014 п. 11.3.1.4", [0, 1]),
         ):
             res_llm = self.agent.handle_conversation(
                 chat_id=123321,
@@ -578,6 +578,35 @@ class TestFireCodeCheckerAgent(unittest.TestCase):
             self.assertEqual(self.agent.extract_user_name("Привіт, я Олександр"), "Олександр")
 
         asyncio.run(_run_all_commands())
+
+    def test_synonym_expansion_and_contextual_followup_query_stitching(self) -> None:
+        """Перевіряє розширення побутових термінів синонімами ДБН та склеювання уточнюючих питань з історією діалогу."""
+        from src.rag import expand_query_with_dbn_synonyms
+
+        expanded = expand_query_with_dbn_synonyms("Які вимоги до датчиків диму та батареї живлення?")
+        self.assertIn("пожежний сповіщувач", expanded)
+        self.assertIn("акумуляторна батарея", expanded)
+
+        # Побутовий запит "датчики диму" повинен знаходити норми ДСТУ CEN/TS 54-14:2021 або ДБН В.2.5-56:2014
+        hits_colloquial = search_fire_code_web("на якій відстані ставити датчики диму?")
+        self.assertTrue(len(hits_colloquial) > 0)
+        self.assertTrue(any("54-14" in h["dbn_code"] or "2.5-56" in h["dbn_code"] for h in hits_colloquial))
+
+        # Контекстне склеювання короткого уточнюючого питання з попереднім питанням користувача
+        chat_id = 333444555
+        self.agent.handle_conversation(
+            chat_id=chat_id,
+            message_text="Яка гранична відстань евакуації з приміщення за ДБН В.1.1-7:2016?",
+        )
+        stitched = self.agent._build_contextual_search_query(chat_id, "А для категорії А?")
+        self.assertIn("Яка гранична відстань евакуації", stitched)
+        self.assertIn("А для категорії А?", stitched)
+
+        res_followup = self.agent.handle_conversation(chat_id=chat_id, message_text="А для категорії А?")
+        self.assertTrue(res_followup["success"])
+        self.assertEqual(res_followup["mode"], "CONVERSATION")
+        self.assertIn("7.2.4", res_followup["formatted_telegram_message"])
+        self.assertIn("15 м", res_followup["formatted_telegram_message"])
 
 
 if __name__ == "__main__":

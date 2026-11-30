@@ -28,6 +28,7 @@ load_dotenv()
 SYSTEM_ROLE_NAME = "Будівельний AI Експерт"
 
 MODEL_EXTRACTOR = "gemini-3.5-flash-lite"
+MODEL_RAG_REASONER = "gemini-3.8-flash"
 MODEL_PRIMARY = "openai/gpt-4o-mini"
 MODEL_ANALYTICAL = "deepseek-v4-flash-0731"
 
@@ -747,6 +748,41 @@ class FireCodeCheckerAgent:
             "react_trace": "\n".join(trace_lines),
         }
 
+    def _build_contextual_search_query(
+        self,
+        chat_id: int,
+        message_text: str,
+    ) -> str:
+        """
+        Якщо поточне запитання є коротким уточненням («А для категорії А?», «А якщо висота 30 м?», «Чи обов'язково це?»),
+        додає до пошукового запиту попереднє запитання користувача з історії діалогу, щоб RAG не втрачав тему.
+        """
+        cleaned = message_text.strip()
+        lower = cleaned.lower()
+        is_short_followup = (
+            len(cleaned) < 75
+            and (
+                re.search(
+                    r"^(?:а\s+якщо|а\s+для|а\s+скільки|а\s+в\s+|а\s+у\s+|а\s+при|а\s+яка|а\s+який|а\s+які|чи\s+обов['’]язков|чи\s+можна|чи\s+допускається|і\s+для|та\s+для|якщо\s+висота|якщо\s+площа|для\s+категорії)",
+                    lower,
+                )
+                or len(cleaned.split()) <= 5
+            )
+        )
+        if not is_short_followup:
+            return cleaned
+
+        history = get_chat_history(chat_id, limit=6, db_path=self.db_path)
+        prev_user_messages = [
+            m["content"].strip()
+            for m in history
+            if m.get("role") == "user" and m.get("content", "").strip() != cleaned
+        ]
+        if prev_user_messages:
+            last_prev = prev_user_messages[-1]
+            return f"{last_prev} {cleaned}"
+        return cleaned
+
     def _generate_llm_rag_answer(
         self,
         user_name: Optional[str],
@@ -754,50 +790,64 @@ class FireCodeCheckerAgent:
         rag_hits: List[Dict[str, str]],
         saved_ctx: Dict[str, Any],
         chat_history: List[Dict[str, Any]],
-    ) -> Optional[str]:
-        """Генерує чіткий висновок за знайденими в RAG нормами ДБН/ДСТУ через LLM."""
+    ) -> Tuple[Optional[str], List[int]]:
+        """
+        Двоступеневий RAG-аналіз (Two-Stage Retrieval + Reranking & Grounded Justification):
+        1. Отримує до 12 кандидатів із бази RAG (1 998 пунктів ДБН/ДСТУ).
+        2. Відбирає індекси 3–4 найбільш релевантних пунктів (відсікаючи шум) та формує
+           глибоко обґрунтований інженерний висновок із точними числовими критеріями, умовами застосування та винятками.
+        """
         if os.getenv("DISABLE_LIVE_LLM") == "1" or not self._has_live_llm_keys():
-            return None
+            return None, list(range(min(3, len(rag_hits))))
 
+        candidates = rag_hits[:12]
         rag_context_block = "\n\n".join(
             f"[{idx}] {h['dbn_code']}: {h['rule_text']} (Джерело: {h['source_url']})"
-            for idx, h in enumerate(rag_hits[:5], start=1)
+            for idx, h in enumerate(candidates, start=1)
         )
         history_block = "\n".join(
-            f"{m['role']}: {m['content'][:200]}" for m in chat_history[-4:]
+            f"{m['role']}: {m['content'][:250]}" for m in chat_history[-4:]
         )
         system_instruction = (
-            f"Ви — {SYSTEM_ROLE_NAME} (FireCodeCheckerAgent), фахівець із державних будівельних норм (ДБН) "
+            f"Ви — {SYSTEM_ROLE_NAME} (FireCodeCheckerAgent), головний інженер-експерт із державних будівельних норм (ДБН) "
             "та стандартів пожежної безпеки України "
             "(ДБН В.1.1-7:2016, ДБН В.2.5-56:2014, ДБН В.2.2-9:2018, ДБН В.2.2-15:2019, ДБН Б.2.2-12:2019, "
             "ДСТУ CEN/TS 54-14:2021, ДСТУ EN 54-4:2003).\n"
-            "Сформулюйте чітку, конкретну відповідь-висновок (2–4 речення) українською мовою на запитання користувача "
-            "виключно на основі наданих фрагментів RAG.\n"
+            "Ваше завдання:\n"
+            "1. Проаналізувати надані фрагменти RAG [1]..[N] та відібрати 2–4 НАЙБІЛЬШ ТОЧНІ Й РЕЛЕВАНТНІ пункти, "
+            "які прямо відповідають на запитання користувача (ігноруйте нерелевантні фрагменти).\n"
+            "2. Сформулювати вичерпний, інженерно обґрунтований висновок українською мовою (3–6 речень), який містить:\n"
+            "   - **Пряму відповідь та точні числові значення** (метри, секунди, години, м², ступені вогнестійкості І–V, класи вогнестійкості EI/REI, категорії А/Б/В/Г/Д);\n"
+            "   - **Умови застосування та інженерне обґрунтування** (залежність норми від площі, поверховості/умовної висоти, кількості людей чи ступеня вогнестійкості, а також можливі нормативні винятки або випадки послаблення/посилення вимог);\n"
+            "   - **Точні посилання прямо в тексті** у форматі: «відповідно до Пункту [номер пункту] [шифр ДБН/ДСТУ]».\n"
             "СУВОРІ ПРАВИЛА:\n"
-            "1. НЕ вітайтеся («Вітаю», «Привіт») і не пишіть вступних фраз — одразу давайте точну відповідь.\n"
-            "2. Обов'язково прямо в тексті вказуйте точні числові норми та посилання у форматі: "
-            "«відповідно до Пункту [номер пункту] [шифр ДБН/ДСТУ]»."
+            "- НЕ вітайтеся («Вітаю», «Привіт») і не пишіть вступних загальних фраз — одразу переходьте до нормативної суті.\n"
+            "- Наприкінці відповіді обов'язково додайте окремий рядок у форматі: `SELECTED_IDS: 1, 3, 5` (де вкажіть номери 2–4 використаних фрагментів [1]..[N] у порядку їх важливості)."
         )
         user_prompt = (
             f"Контекст попередніх повідомлень:\n{history_block}\n\n"
-            f"Знайдені норми з бази знань RAG (PDF ДБН/ДСТУ):\n{rag_context_block}\n\n"
+            f"Кандидати з бази знань RAG (PDF ДБН/ДСТУ):\n{rag_context_block}\n\n"
             f"Запитання користувача: {question}"
         )
 
-        if self.gemini_key and self.gemini_key != "YOUR_GEMINI_KEY":
-            try:
-                from google import genai
-                client = genai.Client(api_key=self.gemini_key)
-                resp = client.models.generate_content(
-                    model=MODEL_EXTRACTOR,
-                    contents=f"{system_instruction}\n\n{user_prompt}",
-                )
-                if resp.text:
-                    return resp.text.strip()
-            except Exception:
-                pass
+        raw_llm_text: Optional[str] = None
 
-        if self.openrouter_key and self.openrouter_key != "YOUR_OPENROUTER_KEY":
+        if self.gemini_key and self.gemini_key != "YOUR_GEMINI_KEY":
+            from google import genai
+            client = genai.Client(api_key=self.gemini_key)
+            for gemini_model in (MODEL_RAG_REASONER, MODEL_EXTRACTOR):
+                try:
+                    resp = client.models.generate_content(
+                        model=gemini_model,
+                        contents=f"{system_instruction}\n\n{user_prompt}",
+                    )
+                    if resp.text:
+                        raw_llm_text = resp.text.strip()
+                        break
+                except Exception:
+                    continue
+
+        if not raw_llm_text and self.openrouter_key and self.openrouter_key != "YOUR_OPENROUTER_KEY":
             try:
                 import requests
                 r = requests.post(
@@ -809,19 +859,34 @@ class FireCodeCheckerAgent:
                             {"role": "system", "content": system_instruction},
                             {"role": "user", "content": user_prompt},
                         ],
-                        "max_tokens": 350,
+                        "max_tokens": 650,
                     },
-                    timeout=15,
+                    timeout=18,
                 )
                 if r.ok:
                     data = r.json()
                     content = data.get("choices", [{}])[0].get("message", {}).get("content")
                     if content:
-                        return content.strip()
+                        raw_llm_text = content.strip()
             except Exception:
                 pass
 
-        return None
+        if not raw_llm_text:
+            return None, list(range(min(3, len(candidates))))
+
+        selected_indices: List[int] = []
+        id_match = re.search(r"SELECTED_IDS\s*:\s*([0-9,\s]+)", raw_llm_text, flags=re.IGNORECASE)
+        if id_match:
+            for token in re.findall(r"\d+", id_match.group(1)):
+                idx0 = int(token) - 1
+                if 0 <= idx0 < len(candidates) and idx0 not in selected_indices:
+                    selected_indices.append(idx0)
+            raw_llm_text = re.sub(r"\n*`?SELECTED_IDS\s*:[^\n]+`?", "", raw_llm_text, flags=re.IGNORECASE).strip()
+
+        if not selected_indices:
+            selected_indices = list(range(min(3, len(candidates))))
+
+        return raw_llm_text, selected_indices[:4]
 
     def format_freeform_normative_response(
         self,
@@ -831,9 +896,22 @@ class FireCodeCheckerAgent:
         user_name: Optional[str],
         saved_ctx: Dict[str, Any],
     ) -> NormativeConsultationOutput:
-        """Формує шаблонну відповідь NormativeConsultationOutput з посиланнями 'Пункт X.Y ДБН ...'."""
+        """Формує обґрунтовану шаблонну відповідь NormativeConsultationOutput з реранкінгом цитат 'Пункт X.Y ДБН ...'."""
+        chat_hist = get_chat_history(chat_id, limit=6, db_path=self.db_path)
+        llm_summary, selected_indices = self._generate_llm_rag_answer(
+            user_name=user_name,
+            question=question,
+            rag_hits=rag_hits,
+            saved_ctx=saved_ctx,
+            chat_history=chat_hist,
+        )
+
         citations: List[NormativeCitationItem] = []
-        for hit in rag_hits[:3]:
+        chosen_hits = [rag_hits[i] for i in selected_indices if 0 <= i < len(rag_hits)]
+        if not chosen_hits:
+            chosen_hits = rag_hits[:3]
+
+        for hit in chosen_hits:
             clause, doc_code = parse_clause_and_doc(hit["dbn_code"])
             citations.append(
                 NormativeCitationItem(
@@ -844,20 +922,13 @@ class FireCodeCheckerAgent:
                 )
             )
 
-        chat_hist = get_chat_history(chat_id, limit=6, db_path=self.db_path)
-        llm_summary = self._generate_llm_rag_answer(
-            user_name=user_name,
-            question=question,
-            rag_hits=rag_hits,
-            saved_ctx=saved_ctx,
-            chat_history=chat_hist,
-        )
-
         if llm_summary:
             short_answer = llm_summary
         elif citations:
-            top = citations[0]
-            short_answer = f"Відповідно до **Пункту {top.clause} {top.doc_code}**: {top.rule_text}"
+            parts = []
+            for idx, c in enumerate(citations[:3], start=1):
+                parts.append(f"Відповідно до **Пункту {c.clause} {c.doc_code}**: {c.rule_text}")
+            short_answer = " ".join(parts)
         else:
             short_answer = "За вашим запитом у базі ДБН/ДСТУ точних норм не знайдено. Уточніть, будь ласка, параметр або назву документа."
 
@@ -992,13 +1063,14 @@ class FireCodeCheckerAgent:
                 f"Запитайте будь-яку норму з ДБН / ДСТУ у довільному форматі або надішліть параметри приміщення для перевірки."
             )
         else:
-            # Виконуємо RAG-пошук по всіх 7 PDF-документах ДБН/ДСТУ
-            rag_hits = search_fire_code_web(message_text)
+            # Виконуємо двоступеневий RAG-пошук (з контекстним доповненням уточнюючих питань та синонімами ДБН)
+            contextual_query = self._build_contextual_search_query(chat_id, message_text)
+            rag_hits = search_fire_code_web(contextual_query, top_k=12)
             if print_trace:
                 print(
                     colorize_react_block(
-                        f'Action: search_fire_code_web(query="{message_text}")\n'
-                        f"Observation: {json.dumps(rag_hits[:3], ensure_ascii=False, indent=2)}"
+                        f'Action: search_fire_code_web(query="{contextual_query}", top_k=12)\n'
+                        f"Observation: {json.dumps(rag_hits[:4], ensure_ascii=False, indent=2)}"
                     ),
                     flush=True,
                 )

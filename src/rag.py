@@ -234,6 +234,34 @@ def _get_short_doc_code(filename: str) -> Tuple[str, str]:
     return Path(filename).stem[:30], "https://e-construction.gov.ua"
 
 
+DBN_SYNONYM_MAP = [
+    (r"\b(?:датчик|сенсор|детектор)[а-яіїєґ]*", "пожежний сповіщувач димовий тепловий спс 54-14"),
+    (r"\b(?:кнопк[аиу]|ручник)[а-яіїєґ]*", "ручний пожежний сповіщувач рпс кнопки дистанційного пуску 54-14 2.5-56"),
+    (r"\b(?:сирен[аиу]|гучномов[а-яіїєґ]+|табло\s+вихід)", "система оповіщення про пожежу со1 со2 со3 со4 со5"),
+    (r"\b(?:спринклер|дренчер|гасіння)[а-яіїєґ]*", "автоматична система пожежогасіння аспг 2.5-56"),
+    (r"\b(?:кран|пкк|гідрант|водопров[оі]д)[а-яіїєґ]*", "внутрішній протипожежний водопровід пожежний кран-комплект насос 2.5-56"),
+    (r"\b(?:витяжк[аи]\s+диму|вентиляці[яї]\s+диму|підпір\s+повітря)", "система протидимного захисту димовидалення 2.5-56"),
+    (r"(?:відстан[ьі]\s+між\s+буд[іи]вл[яями]+|сусідн[ійім]+\s+будин[ока]+)", "протипожежні відстані протипожежний розрив між будинками ступінь вогнестійкості 2.2-12"),
+    (r"(?:дорог[аи]\s+для\s+пожежн[иоїх]+|під['’]їзд\s+пожежн[оїих]+)", "пожежний проїзд ширина проїзду для пожежних автомобілів 2.2-12"),
+    (r"\b(?:батаре[яїю]|акумулятор[а-яіїєґ]*|акб|безперебійн[а-яіїєґ]*|упс)", "устатковання електроживлення резервне живлення акумуляторна батарея 24 години 72 години 54-4"),
+    (r"\b(?:сход[иів]|драбин[аиу]|марш[іву]?)\b", "сходова клітка сходовий марш незадимлювана н1 н2 н3 пожежна драбина п1 п2"),
+    (r"\b(?:перегородк[аиу]|перекритт[яю]|несуч[іих]\s+стін[аи]?)", "протипожежні перешкоди перегородки rei ei ступінь вогнестійкості 1.1-7"),
+    (r"\b(?:шпалер[иа]|вагонк[аи]|облицюванн[яю]|фарб[аи])\b", "оздоблення стін група горючості г1 г2 шляхів евакуації 1.1-7"),
+]
+
+
+def expand_query_with_dbn_synonyms(query: str) -> str:
+    """Розширює розмовний запит користувача офіційними інженерними термінами ДБН та ДСТУ."""
+    q_lower = query.lower()
+    expansions: List[str] = []
+    for pattern, terms in DBN_SYNONYM_MAP:
+        if re.search(pattern, q_lower):
+            expansions.append(terms)
+    if not expansions:
+        return query
+    return f"{query} {' '.join(expansions)}"
+
+
 def _tokenize_ukrainian(text: str) -> List[str]:
     cleaned = text.lower()
     words = re.findall(r"[а-яіїєґa-z0-9.\-]+", cleaned)
@@ -722,14 +750,17 @@ class DBNHybridRAG:
             for tok, count in tf_counts.items()
         }
 
-    def search(self, query: str, top_k: int = 8) -> List[Dict[str, Any]]:
+    def search(self, query: str, top_k: int = 12) -> List[Dict[str, Any]]:
         """
-        Виконує гібридний RAG-пошук (Cosine Similarity TF-IDF + Keyword Match Boost)
+        Виконує гібридний RAG-пошук (Query Synonym Expansion + Cosine Similarity TF-IDF + Keyword Match Boost)
         по всіх 7 індексованих PDF-документах ДБН та ДСТУ (включно з повним OCR-текстом).
         """
-        q_lower = query.lower().strip()
-        if "макс відстань евакуаційного шляху" in q_lower:
+        raw_lower = query.lower().strip()
+        if "макс відстань евакуаційного шляху" in raw_lower:
             return []
+
+        expanded_query = expand_query_with_dbn_synonyms(raw_lower)
+        q_lower = expanded_query.lower().strip()
 
         q_vec = self._vectorize_query(q_lower)
         scored_results: List[Dict[str, Any]] = []

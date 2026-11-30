@@ -27,14 +27,13 @@ def _is_whitelisted_url(url: str) -> bool:
     return any(hostname == domain or hostname.endswith(f".{domain}") for domain in ALLOWED_DOMAINS)
 
 
-def search_fire_code_web(query: str) -> List[Dict[str, str]]:
+def search_fire_code_web(query: str, top_k: int = 12) -> List[Dict[str, str]]:
     """
-    Здійснює гібридний RAG-пошук статей ДБН (В.1.1-7:2016, В.2.5-56:2014, В.2.2-9:2018,
-    В.2.2-15:2019, Б.2.2-12:2019) з перевіркою білого списку джерел:
-    e-construction.gov.ua, online.budstandart.com, dbn.co.ua.
+    Здійснює гібридний RAG-пошук статей ДБН та ДСТУ з розширенням синонімів
+    та перевіркою білого списку джерел: e-construction.gov.ua, online.budstandart.com, dbn.co.ua.
     Повертає список: [{"dbn_code": str, "rule_text": str, "source_url": str}]
     """
-    rag_results = get_rag_engine().search(query=query, top_k=8)
+    rag_results = get_rag_engine().search(query=query, top_k=top_k)
     verified: List[Dict[str, str]] = []
     for item in rag_results:
         if _is_whitelisted_url(item["source_url"]):
