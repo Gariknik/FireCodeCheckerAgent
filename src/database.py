@@ -46,15 +46,31 @@ CREATE TABLE IF NOT EXISTS chat_messages (
 );
 """
 
+CREATE_INDEXES_SQL = [
+    "CREATE INDEX IF NOT EXISTS idx_chat_messages_chat_msg ON chat_messages(chat_id, msg_id DESC);",
+    "CREATE INDEX IF NOT EXISTS idx_inspection_logs_chat_id ON inspection_logs(chat_id, log_id DESC);",
+    "CREATE INDEX IF NOT EXISTS idx_inspection_logs_status ON inspection_logs(status, log_id DESC);",
+]
+
+_INITIALIZED_DBS: set = set()
+
 
 def init_db(db_path: str = DEFAULT_DB_PATH) -> None:
-    """Ініціалізує таблиці inspection_logs, user_sessions та chat_messages у базі даних SQLite."""
+    """Ініціалізує таблиці, індекси та режим WAL у базі даних SQLite (з кешуванням на час роботи процесу)."""
+    abs_key = os.path.abspath(db_path)
+    if abs_key in _INITIALIZED_DBS and os.path.exists(db_path):
+        return
     conn = sqlite3.connect(db_path, timeout=10.0)
     try:
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA synchronous=NORMAL;")
         with conn:
             conn.execute(CREATE_TABLE_SQL)
             conn.execute(CREATE_USER_SESSIONS_SQL)
             conn.execute(CREATE_CHAT_MESSAGES_SQL)
+            for idx_sql in CREATE_INDEXES_SQL:
+                conn.execute(idx_sql)
+        _INITIALIZED_DBS.add(abs_key)
     finally:
         conn.close()
 
@@ -159,15 +175,33 @@ def add_chat_message(
     role: str,
     content: str,
     db_path: str = DEFAULT_DB_PATH,
+    max_history_per_chat: int = 50,
 ) -> None:
-    """Додає повідомлення користувача ('user') або відповідь бота ('assistant') до історії переписки."""
+    """
+    Додає повідомлення користувача ('user') або відповідь бота ('assistant') до історії переписки
+    та автоматично обрізає старі повідомлення понад останні max_history_per_chat для захисту від розростання БД.
+    """
     init_db(db_path)
+    safe_content = (content or "")[:8000]
     conn = sqlite3.connect(db_path, timeout=10.0)
     try:
         with conn:
             conn.execute(
                 "INSERT INTO chat_messages (chat_id, role, content) VALUES (?, ?, ?)",
-                (chat_id, role, content),
+                (chat_id, role, safe_content),
+            )
+            conn.execute(
+                """
+                DELETE FROM chat_messages
+                WHERE chat_id = ?
+                  AND msg_id NOT IN (
+                      SELECT msg_id FROM chat_messages
+                      WHERE chat_id = ?
+                      ORDER BY msg_id DESC
+                      LIMIT ?
+                  )
+                """,
+                (chat_id, chat_id, max_history_per_chat),
             )
     finally:
         conn.close()

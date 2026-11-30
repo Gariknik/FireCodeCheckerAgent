@@ -859,16 +859,24 @@ class DBNHybridRAG:
             }
             ch_with_vec = dict(ch)
             ch_with_vec["tfidf_vector"] = tfidf_vec
+            ch_with_vec["tfidf_norm"] = math.sqrt(sum(v * v for v in tfidf_vec.values()))
+            code_l = ch["dbn_code"].lower()
+            ch_with_vec["dbn_code_lower"] = code_l
+            ch_with_vec["dbn_code_norm"] = code_l.replace("_", "-")
             self.chunks.append(ch_with_vec)
 
-        self._persist_chunks_to_sqlite()
+        self._persist_chunks_to_sqlite(force=force_pdf_reparse or run_ocr_on_scanned)
 
-    def _persist_chunks_to_sqlite(self) -> None:
+    def _persist_chunks_to_sqlite(self, force: bool = False) -> None:
         try:
             conn = sqlite3.connect(self.db_path, timeout=10.0)
             try:
                 with conn:
                     conn.execute(CREATE_RAG_TABLE_SQL)
+                    if not force:
+                        cur = conn.execute("SELECT COUNT(*) FROM rag_chunks")
+                        if cur.fetchone()[0] == len(self.chunks):
+                            return
                     conn.execute("DELETE FROM rag_chunks")
                     rows_to_insert = [
                         (
@@ -878,7 +886,7 @@ class DBNHybridRAG:
                             ch["rule_text"],
                             ch["source_url"],
                             json.dumps(ch["keywords"], ensure_ascii=False),
-                            json.dumps(ch["tfidf_vector"], ensure_ascii=False),
+                            "{}",
                         )
                         for ch in self.chunks
                     ]
@@ -927,6 +935,7 @@ class DBNHybridRAG:
         q_lower = expanded_query.lower().strip()
 
         q_vec = self._vectorize_query(q_lower)
+        q_norm = math.sqrt(sum(v * v for v in q_vec.values())) if q_vec else 0.0
         scored_results: List[Dict[str, Any]] = []
 
         # Перевіряємо, чи в запиті прямо згадано конкретний документ (наприклад "2.5-56", "1.1-7", "2.2-9", "2.2-15", "2.2-12", "54-14", "54-4")
@@ -936,22 +945,30 @@ class DBNHybridRAG:
             mentioned_tags.extend(["54-14", "54-4"])
 
         # Перевіряємо, чи в запиті прямо вказано номер пункту (наприклад "6.5.4", "11.3.1.4", "7.2.5", "Г.3.6")
-        clause_candidates = [
-            m.group(1).lower()
+        clause_regexes = [
+            re.compile(rf"(?:п\.|пункт|таблиця|\s){re.escape(m.group(1).lower())}(?!\.\d|\d)")
             for m in re.finditer(r"(?<![.\d\-])([а-яіїєґa-z]?\d+(?:\.\d+){1,4})(?![.\d\-])", raw_lower)
             if m.group(1) not in {"1.1", "2.5", "2.2", "1.1.7"}
         ]
+        skip_728 = "макс відстань" in q_lower
 
         for ch in self.chunks:
-            if "макс відстань" in q_lower and "7.2.8" in ch["dbn_code"]:
+            if skip_728 and "7.2.8" in ch["dbn_code"]:
                 continue
 
-            cos_sim = _cosine_similarity(q_vec, ch["tfidf_vector"])
+            ch_vec = ch["tfidf_vector"]
+            ch_norm = ch.get("tfidf_norm") or 0.0
+            if q_norm > 0.0 and ch_norm > 0.0:
+                dot = sum(q_val * ch_vec[k] for k, q_val in q_vec.items() if k in ch_vec)
+                cos_sim = dot / (q_norm * ch_norm)
+            else:
+                cos_sim = 0.0
+
             kw_matches = sum(1 for kw in ch["keywords"] if kw in q_lower)
-            ch_code_lower = ch["dbn_code"].lower()
+            ch_code_lower = ch.get("dbn_code_lower") or ch["dbn_code"].lower()
             code_boost = 0.6 if ch_code_lower in q_lower else 0.0
-            for cl_num in clause_candidates:
-                if re.search(rf"(?:п\.|пункт|таблиця|\s){re.escape(cl_num)}(?!\.\d|\d)", ch_code_lower):
+            for cl_re in clause_regexes:
+                if cl_re.search(ch_code_lower):
                     code_boost = max(code_boost, 2.2)
 
             is_cur = bool(ch.get("is_curated"))
@@ -960,7 +977,7 @@ class DBNHybridRAG:
 
             doc_match_boost = 0.0
             if mentioned_tags:
-                ch_code_norm = ch_code_lower.replace("_", "-")
+                ch_code_norm = ch.get("dbn_code_norm") or ch_code_lower.replace("_", "-")
                 if any(mt in ch_code_norm for mt in mentioned_tags):
                     doc_match_boost = 0.45
 

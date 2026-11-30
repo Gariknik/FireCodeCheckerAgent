@@ -2,6 +2,7 @@ import asyncio
 import os
 import re
 import sys
+import time
 import logging
 from typing import Optional
 from dotenv import load_dotenv
@@ -70,6 +71,10 @@ BTN_MEMORY = "🧠 Пам'ять об'єкта"
 BTN_RESET = "🔄 Очистити об'єкт"
 BTN_LOGS = "📊 Журнал перевірок"
 BTN_HELP = "ℹ️ Інструкція"
+
+MAX_USER_INPUT_LEN = 1500
+RATE_LIMIT_SECONDS = 1.2
+_USER_LAST_REQUEST_TS: dict[int, float] = {}
 
 
 def get_main_menu_keyboard() -> ReplyKeyboardMarkup:
@@ -276,6 +281,22 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
     chat_id = update.message.chat_id
     first_name = update.effective_user.first_name if update.effective_user else None
+
+    if len(user_text) > MAX_USER_INPUT_LEN:
+        user_text = user_text[:MAX_USER_INPUT_LEN]
+
+    now_ts = time.monotonic()
+    last_ts = _USER_LAST_REQUEST_TS.get(chat_id, 0.0)
+    if (
+        os.getenv("DISABLE_LIVE_LLM") != "1"
+        and now_ts - last_ts < RATE_LIMIT_SECONDS
+    ):
+        await safe_reply_text(
+            update,
+            "⏳ Зачекайте, будь ласка, секунду перед наступним запитом.",
+        )
+        return
+    _USER_LAST_REQUEST_TS[chat_id] = now_ts
 
     result = await asyncio.to_thread(
         agent.handle_conversation,

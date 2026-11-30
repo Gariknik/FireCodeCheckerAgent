@@ -1,7 +1,6 @@
 import argparse
 import os
 import sys
-import json
 from typing import Optional
 
 from src.agent import FireCodeCheckerAgent

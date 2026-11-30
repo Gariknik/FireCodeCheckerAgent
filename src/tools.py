@@ -89,10 +89,12 @@ def send_telegram_report(chat_id: int, report_payload: Dict[str, Any]) -> Dict[s
                     "formatted_message": formatted_text,
                 }
         except requests.RequestException as exc:
+            # Маскуємо токен бота у тексті помилки, щоб унеможливити його витік у логи або консоль
+            safe_error = str(exc).replace(bot_token, "***REDACTED_TOKEN***") if bot_token else str(exc)
             return {
                 "status": "FAILED_DELIVERY",
                 "delivered_via_api": False,
-                "error": str(exc),
+                "error": safe_error,
                 "formatted_message": formatted_text,
             }
 
