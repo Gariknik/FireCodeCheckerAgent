@@ -617,6 +617,13 @@ class TestFireCodeCheckerAgent(unittest.TestCase):
         self.assertEqual(res_followup["mode"], "CONVERSATION")
         self.assertIn("7.2.4", res_followup["formatted_telegram_message"])
         self.assertIn("15 м", res_followup["formatted_telegram_message"])
+        # За замовчуванням у блоці джерел НЕ цитується весь пункт у лапках «...»
+        self.assertNotIn("«Гранична відстань", res_followup["formatted_telegram_message"])
+
+        # Коли користувач запитує "Що в цьому пункті?", бот повертає розгорнутий зміст пункту
+        res_detail = self.agent.handle_conversation(chat_id=chat_id, message_text="Що в цьому пункті?")
+        self.assertTrue(res_detail["success"])
+        self.assertIn("«Гранична відстань", res_detail["formatted_telegram_message"])
 
 
 if __name__ == "__main__":

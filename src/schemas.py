@@ -126,6 +126,10 @@ class NormativeConsultationOutput(BaseModel):
     question: str
     short_answer: str
     citations: List[NormativeCitationItem] = Field(default_factory=list)
+    show_full_clause_text: bool = Field(
+        default=False,
+        description="Показувати повний текст цитованого пункту лише якщо користувач явно попросив розгорнутий зміст пункту",
+    )
     user_name: Optional[str] = None
     active_room_name: Optional[str] = None
     active_room_area: Optional[float] = None
@@ -133,28 +137,35 @@ class NormativeConsultationOutput(BaseModel):
     def format_telegram_message(self) -> str:
         """
         Формує чітку відповідь за шаблоном із посиланнями на норми:
-        'Пункт {clause} {doc_code}' + клікабельне посилання на документ.
+        - За замовчуванням: стислий висновок + список посилань (номер пункту та нормативний документ) без цитування всього пункту.
+        - Якщо користувач запитав «що в цьому пункті?» (show_full_clause_text=True): додає розгорнутий зміст пункту.
         """
         def _escape_md_body(text: str) -> str:
             return text.replace("_", r"\_").replace("*", "")
 
         citations_lines = []
         for idx, c in enumerate(self.citations, start=1):
-            safe_rule = _escape_md_body(c.rule_text)
             if c.clause.lower().startswith(("таблиця", "розділ", "додаток")):
                 clause_label = f"{c.clause} {c.doc_code}"
             else:
                 clause_label = f"Пункт {c.clause} {c.doc_code}"
-            citations_lines.append(
-                f"{idx}. **{clause_label}**:\n"
-                f"   «{safe_rule}»\n"
-                f"   🔗 Джерело: [{clause_label}]({c.source_url})"
-            )
-        citations_block = "\n\n".join(citations_lines)
+
+            if self.show_full_clause_text:
+                safe_rule = _escape_md_body(c.rule_text)
+                citations_lines.append(
+                    f"{idx}. **{clause_label}**:\n"
+                    f"   «{safe_rule}»\n"
+                    f"   🔗 [{clause_label}]({c.source_url})"
+                )
+            else:
+                citations_lines.append(
+                    f"{idx}. **{clause_label}** — 🔗 [Відкрити документ]({c.source_url})"
+                )
+        citations_block = "\n\n".join(citations_lines) if self.show_full_clause_text else "\n".join(citations_lines)
 
         return (
             f"📘 **НОРМАТИВНА ДОВІДКА ЗА ДБН / ДСТУ**\n\n"
             f"✅ **Висновок:**\n{self.short_answer}\n\n"
-            f"📑 **Нормативні положення:**\n"
+            f"📑 **Нормативні джерела:**\n"
             f"{citations_block}"
         )

@@ -748,25 +748,44 @@ class FireCodeCheckerAgent:
             "react_trace": "\n".join(trace_lines),
         }
 
+    @staticmethod
+    def is_clause_expansion_request(message_text: str) -> bool:
+        """
+        Визначає, чи користувач явно просить розгорнуто показати або процитувати зміст пункту
+        (наприклад: «Що в цьому пункті?», «Процитуй пункт 6.12.1.2», «Дай повний текст цього пункту», «Розпиши детальніше цей пункт»).
+        """
+        lower = message_text.lower().strip()
+        if re.search(
+            r"(?:що\s+(?:в|у|пише|зазначено|сказано)\s+(?:цьому\s+)?пункт|процитуй|цитат[ау]|повний\s+текст|текст\s+пункту|детальн[іi]ше\s+(?:про\s+)?(?:цей\s+)?пункт|розгорнут[ауо]\s+(?:відповідь|про\s+пункт)|розпиши\s+(?:цей\s+)?пункт|що\s+там\s+(?:у|в)\s+пункт)",
+            lower,
+        ):
+            return True
+        if re.search(r"^(?:що\s+в\s+ньому|а\s+що\s+в\s+ньому|процитуй\s+його|детальніше)\??$", lower):
+            return True
+        return False
+
     def _build_contextual_search_query(
         self,
         chat_id: int,
         message_text: str,
     ) -> str:
         """
-        Якщо поточне запитання є коротким уточненням («А для категорії А?», «А якщо висота 30 м?», «Чи обов'язково це?»),
+        Якщо поточне запитання є коротким уточненням («А для категорії А?», «Що в цьому пункті?», «А якщо висота 30 м?»),
         додає до пошукового запиту попереднє запитання користувача з історії діалогу, щоб RAG не втрачав тему.
         """
         cleaned = message_text.strip()
         lower = cleaned.lower()
         is_short_followup = (
-            len(cleaned) < 75
-            and (
-                re.search(
-                    r"^(?:а\s+якщо|а\s+для|а\s+скільки|а\s+в\s+|а\s+у\s+|а\s+при|а\s+яка|а\s+який|а\s+які|чи\s+обов['’]язков|чи\s+можна|чи\s+допускається|і\s+для|та\s+для|якщо\s+висота|якщо\s+площа|для\s+категорії)",
-                    lower,
+            self.is_clause_expansion_request(cleaned)
+            or (
+                len(cleaned) < 75
+                and (
+                    re.search(
+                        r"^(?:а\s+якщо|а\s+для|а\s+скільки|а\s+в\s+|а\s+у\s+|а\s+при|а\s+яка|а\s+який|а\s+які|чи\s+обов['’]язков|чи\s+можна|чи\s+допускається|і\s+для|та\s+для|якщо\s+висота|якщо\s+площа|для\s+категорії|що\s+в\s+цьому)",
+                        lower,
+                    )
+                    or len(cleaned.split()) <= 5
                 )
-                or len(cleaned.split()) <= 5
             )
         )
         if not is_short_followup:
@@ -790,12 +809,12 @@ class FireCodeCheckerAgent:
         rag_hits: List[Dict[str, str]],
         saved_ctx: Dict[str, Any],
         chat_history: List[Dict[str, Any]],
+        detailed_mode: bool = False,
     ) -> Tuple[Optional[str], List[int]]:
         """
-        Двоступеневий RAG-аналіз (Two-Stage Retrieval + Reranking & Grounded Justification):
-        1. Отримує до 12 кандидатів із бази RAG (1 998 пунктів ДБН/ДСТУ).
-        2. Відбирає індекси 3–4 найбільш релевантних пунктів (відсікаючи шум) та формує
-           глибоко обґрунтований інженерний висновок із точними числовими критеріями, умовами застосування та винятками.
+        Двоступеневий RAG-аналіз:
+        - За замовчуванням (detailed_mode=False): дає коротку, пряму відповідь (1–2 речення) з посиланням на номер пункту і документ.
+        - Якщо користувач запитав «що в цьому пункті?» (detailed_mode=True): дає розгорнуте пояснення всіх вимог, підпунктів та умов цього пункту.
         """
         if os.getenv("DISABLE_LIVE_LLM") == "1" or not self._has_live_llm_keys():
             return None, list(range(min(2, len(rag_hits))))
@@ -808,6 +827,18 @@ class FireCodeCheckerAgent:
         history_block = "\n".join(
             f"{m['role']}: {m['content'][:250]}" for m in chat_history[-4:]
         )
+        if detailed_mode:
+            mode_instruction = (
+                "Користувач просить детально розкрити зміст нормативного пункту.\n"
+                "Надайте РОЗГОРНУТУ, вичерпну відповідь (4–6 речень), детально перерахувавши всі вимоги, числові показники, "
+                "підпункти, умови застосування та винятки, зазначені в цьому пункті ДБН/ДСТУ."
+            )
+        else:
+            mode_instruction = (
+                "Надайте КОРОТКУ, максимально конкретну відповідь по суті (1–2 речення, без «води» та без переказу всього пункту): "
+                "вкажіть лише пряму вимогу/числове значення та посилання у форматі «відповідно до Пункту [номер] [шифр ДБН/ДСТУ]»."
+            )
+
         system_instruction = (
             f"Ви — {SYSTEM_ROLE_NAME} (FireCodeCheckerAgent), головний інженер-експерт із державних будівельних норм (ДБН) "
             "та стандартів пожежної безпеки України "
@@ -815,12 +846,8 @@ class FireCodeCheckerAgent:
             "ДСТУ CEN/TS 54-14:2021, ДСТУ EN 54-4:2003).\n"
             "Ваше завдання:\n"
             "1. Проаналізувати надані фрагменти RAG (ID=1..N) та відібрати ТІЛЬКИ 1 або 2 НАЙБІЛЬШ ТОЧНІ пункти, "
-            "які прямо відповідають на поставлене запитання. СУВОРО ЗАБОРОНЕНО додавати побічні або загальні пункти "
-            "«для обсягу» (якщо питання про кабель — цитуйте лише пункти про кабель, не додавайте пункти про типи СО1–СО3 чи пуск інших систем!).\n"
-            "2. Сформулювати лаконічний, чіткий та обґрунтований інженерний висновок українською мовою (2–3 речення, без «води» і повторів), який містить:\n"
-            "   - **Пряму відповідь та конкретні нормативні параметри/класи** (наприклад, PH 30, PH 120, REI, метри, години, м², категорії);\n"
-            "   - **Ключову умову застосування**;\n"
-            "   - **Точне посилання в тексті** у форматі: «відповідно до Пункту [номер пункту] [шифр ДБН/ДСТУ]».\n"
+            "які прямо відповідають на поставлене запитання.\n"
+            f"2. {mode_instruction}\n"
             "СУВОРІ ПРАВИЛА:\n"
             "- НЕ вітайтеся («Вітаю», «Привіт») і не пишіть вступних загальних фраз — одразу давайте суть.\n"
             "- КАТЕГОРИЧНО ЗАБОРОНЕНО писати в тексті висновку внутрішні номери фрагментів типу `[1]`, `[10]`, `ID=10` або числа після року стандарту!\n"
@@ -903,7 +930,12 @@ class FireCodeCheckerAgent:
         user_name: Optional[str],
         saved_ctx: Dict[str, Any],
     ) -> NormativeConsultationOutput:
-        """Формує обґрунтовану шаблонну відповідь NormativeConsultationOutput з реранкінгом цитат 'Пункт X.Y ДБН ...'."""
+        """
+        Формує шаблонну відповідь NormativeConsultationOutput:
+        - за замовчуванням: стислий висновок + номер пункту і документ без цитування всього тексту пункту;
+        - якщо користувач запитав «що в цьому пункті?»: розгорнута відповідь із повним змістом пункту.
+        """
+        detailed_mode = self.is_clause_expansion_request(question)
         chat_hist = get_chat_history(chat_id, limit=6, db_path=self.db_path)
         llm_summary, selected_indices = self._generate_llm_rag_answer(
             user_name=user_name,
@@ -911,6 +943,7 @@ class FireCodeCheckerAgent:
             rag_hits=rag_hits,
             saved_ctx=saved_ctx,
             chat_history=chat_hist,
+            detailed_mode=detailed_mode,
         )
 
         citations: List[NormativeCitationItem] = []
@@ -933,7 +966,11 @@ class FireCodeCheckerAgent:
             short_answer = llm_summary
         elif citations:
             top = citations[0]
-            short_answer = f"Відповідно до **Пункту {top.clause} {top.doc_code}**: {top.rule_text}"
+            if detailed_mode:
+                short_answer = f"Розгорнутий зміст **Пункту {top.clause} {top.doc_code}**: {top.rule_text}"
+            else:
+                first_sentence = re.split(r"(?<=[.!?])\s+", top.rule_text.strip())[0]
+                short_answer = f"Відповідно до **Пункту {top.clause} {top.doc_code}**: {first_sentence}"
         else:
             short_answer = "За вашим запитом у базі ДБН/ДСТУ точних норм не знайдено. Уточніть, будь ласка, параметр або назву документа."
 
@@ -941,6 +978,7 @@ class FireCodeCheckerAgent:
             question=question,
             short_answer=short_answer,
             citations=citations,
+            show_full_clause_text=detailed_mode,
             user_name=user_name,
             active_room_name=saved_ctx.get("room_name"),
             active_room_area=saved_ctx.get("area_sqm"),
