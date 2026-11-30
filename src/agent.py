@@ -84,7 +84,7 @@ class FireCodeCheckerAgent:
                 return candidate.capitalize()
 
         m_greeting_name = re.search(
-            r"(?:привіт|вітаю|добрий\s+день|доброго\s+дня)[,!\s]+я\s+([А-ЯІЇЄҐA-Z][а-яіїєґa-z'’\-]{2,20})(?=[,.!\s]|$)",
+            r"(?:[Пп]ривіт|[Вв]ітаю|[Дд]обрий\s+день|[Дд]оброго\s+дня)[,!\s]+[Яя]\s+([А-ЯІЇЄҐA-Z][а-яіїєґa-z'’\-]{2,20})(?=[,.!\s]|$)",
             raw_text.strip(),
         )
         if m_greeting_name:
