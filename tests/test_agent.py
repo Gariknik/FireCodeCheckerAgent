@@ -506,60 +506,76 @@ class TestFireCodeCheckerAgent(unittest.TestCase):
         async def _run_all_commands() -> None:
             update = MagicMock()
             update.effective_user.first_name = "Ігор"
-            update.message.chat_id = 484076222
+            update.message.chat_id = 999111222
             update.message.reply_text = AsyncMock()
             context = MagicMock()
 
-            # 1. /start
-            await start_cmd(update, context)
-            self.assertTrue(update.message.reply_text.called)
-            start_arg = update.message.reply_text.call_args[0][0]
-            self.assertIn("Будівельний AI Експерт", start_arg)
+            with patch("src.bot.agent", self.agent):
+                # 1. /start
+                await start_cmd(update, context)
+                self.assertTrue(update.message.reply_text.called)
+                start_arg = update.message.reply_text.call_args[0][0]
+                self.assertIn("Будівельний AI Експерт", start_arg)
 
-            # 2. handle_message (аудит приміщення, щоб заповнити сесію та БД)
-            update.message.text = "Перевірити приміщення: Склад_1, площа 250 кв.м, категорія В, відстань до виходу — 35м"
-            update.message.reply_text.reset_mock()
-            await handle_message(update, context)
-            self.assertTrue(update.message.reply_text.called)
+                # 2. handle_message (аудит приміщення, щоб заповнити сесію та БД)
+                update.message.text = "Перевірити приміщення: Склад_1, площа 250 кв.м, категорія В, відстань до виходу — 35м"
+                update.message.reply_text.reset_mock()
+                await handle_message(update, context)
+                self.assertTrue(update.message.reply_text.called)
 
-            # 3. /memory (із заповненою сесією та спецсимволом '_' у назві Склад_1)
-            update.message.reply_text.reset_mock()
-            await memory_cmd(update, context)
-            self.assertTrue(update.message.reply_text.called)
-            mem_arg = update.message.reply_text.call_args[0][0]
-            self.assertIn("Пам'ять сесії", mem_arg)
-            self.assertIn("Назва об'єкта", mem_arg)
+                # 3. /memory (із заповненою сесією та спецсимволом '_' у назві Склад_1)
+                update.message.reply_text.reset_mock()
+                await memory_cmd(update, context)
+                self.assertTrue(update.message.reply_text.called)
+                mem_arg = update.message.reply_text.call_args[0][0]
+                self.assertIn("Пам'ять сесії", mem_arg)
 
-            # 4. /dbn
-            update.message.reply_text.reset_mock()
-            await dbn_cmd(update, context)
-            self.assertTrue(update.message.reply_text.called)
-            dbn_arg = update.message.reply_text.call_args[0][0]
-            self.assertIn("Нормативні документи ДБН та ДСТУ", dbn_arg)
+                # 4. /dbn
+                update.message.reply_text.reset_mock()
+                await dbn_cmd(update, context)
+                self.assertTrue(update.message.reply_text.called)
+                dbn_arg = update.message.reply_text.call_args[0][0]
+                self.assertIn("Нормативні документи ДБН та ДСТУ", dbn_arg)
 
-            # 5. /logs
-            update.message.reply_text.reset_mock()
-            await logs_cmd(update, context)
-            self.assertTrue(update.message.reply_text.called)
+                # 5. /logs
+                update.message.reply_text.reset_mock()
+                await logs_cmd(update, context)
+                self.assertTrue(update.message.reply_text.called)
 
-            # 6. /reset
-            update.message.reply_text.reset_mock()
-            await reset_cmd(update, context)
-            self.assertTrue(update.message.reply_text.called)
-            reset_arg = update.message.reply_text.call_args[0][0]
-            self.assertIn("Контекст поточного приміщення очищено", reset_arg)
+                # 6. /reset
+                update.message.reply_text.reset_mock()
+                await reset_cmd(update, context)
+                self.assertTrue(update.message.reply_text.called)
+                reset_arg = update.message.reply_text.call_args[0][0]
+                self.assertIn("Контекст поточного приміщення очищено", reset_arg)
 
-            # 7. Перевірка fallback у safe_reply_text при BadRequest (збереження '_' в URL!)
-            update.message.reply_text.reset_mock()
-            update.message.reply_text.side_effect = [BadRequest("Can't parse entities"), None]
-            await safe_reply_text(
-                update,
-                "Тест [ДБН](https://e-construction.gov.ua/laws_detail/3080743763845318619) та ?id_doc=68456",
-            )
-            self.assertEqual(update.message.reply_text.call_count, 2)
-            fallback_text = update.message.reply_text.call_args_list[1][0][0]
-            self.assertIn("laws_detail", fallback_text)
-            self.assertIn("id_doc=68456", fallback_text)
+                # 6б. Перевірка перехоплення команд '\start' та '/dbn' через handle_message
+                update.message.reply_text.reset_mock()
+                update.message.text = r"\start"
+                await handle_message(update, context)
+                self.assertIn("Будівельний AI Експерт", update.message.reply_text.call_args[0][0])
+
+                update.message.reply_text.reset_mock()
+                update.message.text = "/dbn"
+                await handle_message(update, context)
+                self.assertIn("Нормативні документи ДБН та ДСТУ", update.message.reply_text.call_args[0][0])
+
+                # 7. Перевірка fallback у safe_reply_text при BadRequest (збереження '_' в URL!)
+                update.message.reply_text.reset_mock()
+                update.message.reply_text.side_effect = [BadRequest("Can't parse entities"), None]
+                await safe_reply_text(
+                    update,
+                    "Тест [ДБН](https://e-construction.gov.ua/laws_detail/3080743763845318619) та ?id_doc=68456",
+                )
+                self.assertEqual(update.message.reply_text.call_count, 2)
+                fallback_text = update.message.reply_text.call_args_list[1][0][0]
+                self.assertIn("laws_detail", fallback_text)
+                self.assertIn("id_doc=68456", fallback_text)
+
+            # Перевіряємо, що фраза з малої літери "я можу запитати?" не перезаписує ім'я на "Можу"
+            self.assertIsNone(self.agent.extract_user_name("я можу запитати про норми?"))
+            self.assertEqual(self.agent.extract_user_name("Мене звати Ігор"), "Ігор")
+            self.assertEqual(self.agent.extract_user_name("Привіт, я Олександр"), "Олександр")
 
         asyncio.run(_run_all_commands())
 

@@ -53,13 +53,11 @@ FIELD_LABELS_UA = {
 async def safe_reply_text(update: Update, text: str) -> None:
     """
     Безпечна відправка повідомлення в Telegram:
-    спочатку намагається надіслати з Markdown-форматуванням (конвертуючи ** у * для Telegram Markdown v1),
-    а при помилці парсингу сутностей (BadRequest: Can't parse entities) — автоматично надсилає чистим текстом.
+    конвертує **текст** у *текст* для Telegram Markdown v1 та має автоматичний fallback на чистий текст.
     """
     if not update.message:
         return
     try:
-        # У Telegram Markdown v1 жирний шрифт позначається одинарною зірочкою *текст*
         tg_md_text = re.sub(r"\*\*([^*]+)\*\*", r"*\1*", text)
         await update.message.reply_text(
             tg_md_text,
@@ -67,7 +65,6 @@ async def safe_reply_text(update: Update, text: str) -> None:
             disable_web_page_preview=True,
         )
     except BadRequest:
-        # Важливо: не видаляємо символ '_', щоб не пошкодити URL-адреси виду laws_detail або id_doc!
         clean_plain = text.replace(r"\_", "_").replace("**", "")
         await update.message.reply_text(
             clean_plain,
@@ -88,7 +85,7 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "2️⃣ *Нормативний аудит приміщення:* надішліть параметри об'єкта для автоматичної перевірки на відповідність ДБН.\n"
         "3️⃣ *Пам'ять діалогу:* я запам'ятовую ваше ім'я та параметри поточного об'єкта — у наступних повідомленнях можна змінювати лише окремі характеристики.\n\n"
         "📋 *Приклад запиту на аудит:*\n"
-        "`Привіт, мене звати Ігор. Перевірити приміщення: Складський комплекс, площа 250 кв.м, категорія В, кількість людей в приміщенні — 30, оздоблення стін — Г1, відстань до виходу — 35м.`\n\n"
+        "`Перевірити приміщення: Складський комплекс, площа 250 кв.м, категорія В, кількість людей в приміщенні — 30, оздоблення стін — Г1, відстань до виходу — 35м.`\n\n"
         "🛠 *Команди:*\n"
         "• `/start` — привітання та довідка\n"
         "• `/memory` — що бот пам'ятає про вас та поточний об'єкт\n"
@@ -106,7 +103,7 @@ async def memory_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     chat_id = update.message.chat_id
     session = get_user_session(chat_id)
     history = get_chat_history(chat_id, limit=6)
-    user_name = session.get("user_name") or "Не вказано"
+    user_name = session.get("user_name") or (update.effective_user.first_name if update.effective_user else None) or "Не вказано"
     ctx = session.get("room_context") or {}
 
     ctx_lines = []
@@ -134,12 +131,12 @@ async def reset_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     clear_user_session(update.message.chat_id, keep_name=True)
     await safe_reply_text(
         update,
-        "🔄 Контекст поточного приміщення очищено (ваше ім'я збережено). Можете надсилати новий об'єкт для перевірки!",
+        "🔄 Контекст поточного приміщення очищено. Можете ставити нові запитання або надсилати новий об'єкт для перевірки!",
     )
 
 
 async def dbn_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Команда /dbn — переіндексовує папку data/dbn_docs/ і виводить перелік нормативних документів ДБН у RAG."""
+    """Команда /dbn — виводить перелік нормативних PDF-документів ДБН та ДСТУ у базі знань RAG."""
     if not update.message:
         return
     docs = get_rag_engine().list_indexed_documents()
@@ -159,7 +156,7 @@ async def logs_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     print(format_logs_for_console(logs, stats=stats), flush=True)
 
     if not logs:
-        await safe_reply_text(update, "📭 У базі даних ще немає записів для цього чату.")
+        await safe_reply_text(update, "📭 У базі даних ще немає записів аудитів для цього чату.")
         return
 
     lines = ["📊 *Останні перевірки з БД SQLite:*"]
@@ -177,8 +174,26 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     if not update.message or not update.message.text:
         return
 
+    user_text = update.message.text.strip()
+    # Перехоплюємо команди, навіть якщо користувач ввів їх через зворотний слеш (\start, \dbn) або з пробілом
+    normalized_cmd = user_text.lower().lstrip("/\\").split()[0] if user_text.startswith(("/", "\\")) else ""
+    if normalized_cmd == "start":
+        await start_cmd(update, context)
+        return
+    if normalized_cmd == "dbn":
+        await dbn_cmd(update, context)
+        return
+    if normalized_cmd == "memory":
+        await memory_cmd(update, context)
+        return
+    if normalized_cmd == "reset":
+        await reset_cmd(update, context)
+        return
+    if normalized_cmd == "logs":
+        await logs_cmd(update, context)
+        return
+
     chat_id = update.message.chat_id
-    user_text = update.message.text
     first_name = update.effective_user.first_name if update.effective_user else None
 
     result = agent.handle_conversation(
@@ -195,6 +210,10 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         await safe_reply_text(update, result["formatted_telegram_message"])
 
 
+async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+    logging.error("Telegram Bot Exception: %s", context.error)
+
+
 def run_telegram_bot() -> None:
     init_db()
     get_rag_engine()
@@ -204,6 +223,7 @@ def run_telegram_bot() -> None:
             "TELEGRAM_BOT_TOKEN не налаштовано у .env. Вкажіть дійсний токен Telegram-бота."
         )
     app = ApplicationBuilder().token(token).build()
+    app.add_error_handler(error_handler)
     app.add_handler(CommandHandler("start", start_cmd))
     app.add_handler(CommandHandler("memory", memory_cmd))
     app.add_handler(CommandHandler("reset", reset_cmd))

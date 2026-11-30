@@ -7,8 +7,7 @@ def parse_clause_and_doc(raw_dbn_code: str) -> Tuple[str, str]:
     """
     Розділяє рядок коду норми (наприклад, 'ДБН В.1.1-7:2016 п. 7.2.5' або
     'ДБН В.2.5-56:2014 Пункт 11.3.1.4 (стор. 31-45)') на:
-    (номер_пункту, назва_документа_ДБН_або_ДСТУ).
-    Результат використовується у шаблоні: 'Пункт {clause} {doc_code}'.
+    (номер_пункту, шифр_документа_ДБН_або_ДСТУ).
     """
     cleaned = re.sub(r"\s*#\d+$", "", raw_dbn_code.strip())
     cleaned = re.sub(r"\s*\(стор\.\s*[\d\-]+\)", "", cleaned).strip()
@@ -39,10 +38,10 @@ class BuildingRoomInput(BaseModel):
     door_opening: Optional[str] = Field(default=None, description="Напрямок відчинення дверей (назовні/всередину)")
     wall_finish: Optional[str] = Field(default=None, description="Матеріал оздоблення стін або група горючості (Г1-Г4)")
     evac_distance_m: Optional[float] = Field(default=None, ge=0, description="Фактична відстань евакуації в м")
-    sps_installed: Optional[bool] = Field(default=None, description="Наявність системи пожежної сигналізації (СПС) за ДБН В.2.5-56:2014")
-    aspg_installed: Optional[bool] = Field(default=None, description="Наявність автоматичної системи пожежогасіння (АСПГ) за ДБН В.2.5-56:2014")
-    fire_distance_m: Optional[float] = Field(default=None, ge=0, description="Протипожежна відстань (розрив) між будинками в м за ДБН Б.2.2-12:2019")
-    fire_road_width_m: Optional[float] = Field(default=None, gt=0, description="Ширина пожежного проїзду в м за ДБН Б.2.2-12:2019")
+    sps_installed: Optional[bool] = Field(default=None, description="Наявність системи пожежної сигналізації (СПС)")
+    aspg_installed: Optional[bool] = Field(default=None, description="Наявність автоматичної системи пожежогасіння (АСПГ)")
+    fire_distance_m: Optional[float] = Field(default=None, ge=0, description="Протипожежна відстань між будинками в м")
+    fire_road_width_m: Optional[float] = Field(default=None, gt=0, description="Ширина пожежного проїзду в м")
 
     @field_validator("category")
     @classmethod
@@ -71,10 +70,10 @@ class FireSafetyReportOutput(BaseModel):
     summary_text: str
     defects: List[DefectItem] = Field(default_factory=list)
     verified_sources: List[str] = Field(default_factory=list)
-    user_name: Optional[str] = Field(default=None, description="Ім'я користувача з пам'яті діалогу")
+    user_name: Optional[str] = Field(default=None)
 
     def format_telegram_message(self) -> str:
-        """Формує повідомлення для Telegram строго за шаблонами System Prompt."""
+        """Формує звіт нормативного аудиту приміщення для Telegram."""
         def _safe_md_source(url: str) -> str:
             return url.replace("_", r"\_")
 
@@ -117,12 +116,12 @@ class FireSafetyReportOutput(BaseModel):
 class NormativeCitationItem(BaseModel):
     clause: str = Field(description="Номер пункту (наприклад, 7.2.5 або 11.3.1.4)")
     doc_code: str = Field(description="Шифр документа (наприклад, ДБН В.1.1-7:2016 або ДБН В.2.5-56:2014)")
-    rule_text: str = Field(description="Зміст нормативної вимоги")
-    source_url: str = Field(description="Перевірене посилання на документ")
+    rule_text: str = Field(description="Зміст нормативної вимоги з бази RAG")
+    source_url: str = Field(description="Перевірене робоче посилання на документ")
 
 
 class NormativeConsultationOutput(BaseModel):
-    """Сувора Pydantic-схема шаблонної відповіді на довільне запитання користувача за нормами ДБН/ДСТУ."""
+    """Pydantic-схема шаблонної відповіді з бази знань RAG із чіткими посиланнями на пункти ДБН/ДСТУ."""
     question: str
     short_answer: str
     citations: List[NormativeCitationItem] = Field(default_factory=list)
@@ -132,39 +131,25 @@ class NormativeConsultationOutput(BaseModel):
 
     def format_telegram_message(self) -> str:
         """
-        Формує відповідь на довільне запитання строго за шаблоном із посиланням на норми:
-        'Пункт {clause} {doc_code}'.
+        Формує чітку відповідь за шаблоном із посиланнями на норми:
+        'Пункт {clause} {doc_code}' + клікабельне посилання на документ.
         """
         def _escape_md_body(text: str) -> str:
-            # Екрануємо спецсимволи Markdown всередині цитат OCR, щоб формули типу M_min або *примітка* не ламали парсер Telegram
             return text.replace("_", r"\_").replace("*", "")
 
-        user_line = f"👤 Користувач: {self.user_name}\n" if self.user_name else ""
         citations_lines = []
         for idx, c in enumerate(self.citations, start=1):
             safe_rule = _escape_md_body(c.rule_text)
             citations_lines.append(
                 f"{idx}. **Пункт {c.clause} {c.doc_code}**:\n"
                 f"   «{safe_rule}»\n"
-                f"   🔗 Посилання: [Пункт {c.clause} {c.doc_code}]({c.source_url})"
+                f"   🔗 Джерело: [Пункт {c.clause} {c.doc_code}]({c.source_url})"
             )
         citations_block = "\n\n".join(citations_lines)
 
-        room_footer = ""
-        if self.active_room_name:
-            area_str = f" (площа {self.active_room_area:g} м²)" if self.active_room_area else ""
-            safe_room = _escape_md_body(self.active_room_name)
-            room_footer = (
-                f"\n\n💡 _Об'єкт у пам'яті діалогу: «{safe_room}»{area_str}._"
-            )
-
-        safe_q = _escape_md_body(self.question)
         return (
-            f"📘 **НОРМАТИВНА ДОВІДКА ЗА ДБН / ДСТУ**\n"
-            f"{user_line}"
-            f"❓ **Запитання:** _{safe_q}_\n\n"
-            f"✅ **Відповідь:**\n{self.short_answer}\n\n"
-            f"📑 **Нормативні посилання:**\n"
+            f"📘 **НОРМАТИВНА ДОВІДКА ЗА ДБН / ДСТУ**\n\n"
+            f"✅ **Висновок:**\n{self.short_answer}\n\n"
+            f"📑 **Нормативні положення:**\n"
             f"{citations_block}"
-            f"{room_footer}"
         )
