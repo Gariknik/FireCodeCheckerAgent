@@ -70,11 +70,11 @@
 
 ```mermaid
 flowchart TD
-    User(["👤 Користувач (Telegram / CLI)"]) -->|"Запитання, параметри об'єкта або кнопка меню"| Bot["🤖 Telegram Bot / CLI (src/bot.py, main.py)"]
-    Bot --> Router{"🧠 Маршрутизатор діалогу\nhandle_conversation (src/agent.py)"}
+    User(["👤 Користувач (Telegram / CLI)"]) -->|"Запитання, параметри об'єкта або кнопка меню"| Bot["🤖 Telegram Bot / CLI (src/bot.py, main.py)\n• Rate Limiting (1.2 с) & Input Cap (<=1500 симв.)\n• Меню команд + ReplyKeyboardMarkup"]
+    Bot -->|"asyncio.to_thread"| Router{"🧠 Маршрутизатор діалогу\nhandle_conversation (src/agent.py)"}
 
     %% Пам'ять сесії
-    Router <-->|"Ім'я користувача, історія чату\nта параметри поточного об'єкта"| MemDB[("💾 SQLite Memory\nuser_sessions & chat_messages")]
+    Router <-->|"Ім'я користувача, історія чату (<=50 повід.)\nта параметри поточного об'єкта"| MemDB[("💾 SQLite WAL + Індекси\nuser_sessions & chat_messages")]
 
     %% Гілка 1: Аудит приміщення
     Router -->|"1. Аудит приміщення\n(новий або уточнення параметрів)"| Extract["⚡ Парсинг та Merge контексту\nBuildingRoomInput (Pydantic v2)"]
@@ -84,31 +84,32 @@ flowchart TD
 
     %% Гілка 2: Консультація по ДБН/ДСТУ
     Router -->|"2. Запитання у довільному форматі\nабо запит повного тексту пункту"| ContextStitch["🔗 Контекстне склеювання + Синоніми ДБН\n_build_contextual_search_query"]
-    ContextStitch --> RAGSearch["🔎 Гібридний RAG-пошук (top_k=12)\nTF-IDF + 4-грами + Exact Clause Boost"]
+    ContextStitch --> RAGSearch["🔎 Гібридний RAG-пошук (top_k=12)\nПопередньо обчислені TF-IDF норми + 4-грами + Exact Clause Boost"]
     ReAct <--> RAGSearch
 
     %% База RAG
     subgraph RAG_Knowledge_Base ["📚 База знань RAG (7 PDF ДБН/ДСТУ — 563 стор. / 1 800 семантичних пунктів)"]
-        PDFs["📄 5 сканованих PDF ДБН + 2 текстових PDF ДСТУ"] -->|"Семантичний парсинг пунктів + Gemini OCR"| OCRCache[("🗄 rag_chunks & ocr_extracted_chunks.json")]
+        PDFs["📄 5 сканованих PDF ДБН + 2 текстових PDF ДСТУ"] -->|"Семантичний парсинг пунктів + Gemini OCR"| OCRCache[("🗄 rag_pdf_cache & ocr_extracted_chunks.json")]
     end
     RAGSearch <--> OCRCache
 
     %% Оцінка та генерація звіту аудиту
     ReAct --> Eval["📐 Перевірка відповідності ДБН\nevaluate_compliance"]
     Eval --> OutSchema["📋 FireSafetyReportOutput\n(🟢 PASSED / 🔴 FAILED)"]
-    OutSchema --> LogDB[("📊 SQLite Журнал Аудитів\ninspection_logs")]
-    OutSchema --> Deliver["📨 Відправка звіту в Telegram"]
+    OutSchema --> LogDB[("📊 SQLite Журнал Аудитів\ninspection_logs (токени + USD)")]
+    OutSchema --> Deliver["📨 Відправка звіту (safe_reply_text)\nАвторозбиття >3800 симв. + Redaction токена"]
 
     %% Двоступеневий RAG-відповідач
-    RAGSearch -->|"Топ-12 кандидатів"| Rerank{"🎯 Режим відповіді"}
-    Rerank -->|"Звичайне питання"| ShortLLM["✅ Лаконічний висновок (1–2 речення)\n+ Пункт X.Y ДБН/ДСТУ (без зайвих цитат)"]
+    RAGSearch -->|"Топ-12 кандидатів + <user_question>"| Rerank{"🎯 Режим відповіді"}
+    Rerank -->|"Звичайне питання"| ShortLLM["✅ LLM Reranking (gemini-3.5-flash-lite)\nЛаконічний висновок (1–2 речення) + Пункт X.Y ДБН/ДСТУ"]
     Rerank -->|"«Приведи повністю пункт X.Y»\nабо «Що в цьому пункті?»"| FullClause["📖 Exact Clause Match + Зшивання частин\nПовний дослівний текст пункту з RAG"]
 
+    ShortLLM --> Deliver
+    FullClause --> Deliver
+    ErrReply --> Deliver
     Deliver --> User
-    ShortLLM --> User
-    FullClause --> User
-    ErrReply --> User
     ReAct -.->|"Кольоровий лог (colorama)"| Console["🖥 Консоль сервера: ReAct Trace"]
+    RAGSearch -.->|"Кольоровий лог (colorama)"| Console
 ```
 
 ---
