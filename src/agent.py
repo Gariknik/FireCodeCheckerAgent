@@ -752,15 +752,18 @@ class FireCodeCheckerAgent:
     def is_clause_expansion_request(message_text: str) -> bool:
         """
         Визначає, чи користувач явно просить розгорнуто показати або процитувати зміст пункту
-        (наприклад: «Що в цьому пункті?», «Процитуй пункт 6.12.1.2», «Дай повний текст цього пункту», «Розпиши детальніше цей пункт»).
+        (наприклад: «Що в цьому пункті?», «Приведи повністю пункт 6.5.4 ДСТУ», «Процитуй пункт 6.12.1.2», «Дай повний текст цього пункту»).
         """
         lower = message_text.lower().strip()
         if re.search(
-            r"(?:що\s+(?:в|у|пише|зазначено|сказано)\s+(?:цьому\s+)?пункт|процитуй|цитат[ау]|повний\s+текст|текст\s+пункту|детальн[іi]ше\s+(?:про\s+)?(?:цей\s+)?пункт|розгорнут[ауо]\s+(?:відповідь|про\s+пункт)|розпиши\s+(?:цей\s+)?пункт|що\s+там\s+(?:у|в)\s+пункт)",
+            r"(?:що\s+(?:в|у|пише|зазначено|сказано)\s+(?:цьому\s+)?пункт|процитуй|цитат[ау]|повний\s+текст|повністю\s+(?:пункт|п\.)|пункт[^\n]{0,25}повністю|(?:приведи|наведи|покажи|дай|виведи)\s+(?:повністю\s+)?(?:пункт|п\.)|текст\s+пункту|детальн[іi]ше\s+(?:про\s+)?(?:цей\s+)?пункт|розгорнут[ауо]\s+(?:відповідь|про\s+пункт)|розпиши\s+(?:цей\s+)?пункт|що\s+там\s+(?:у|в)\s+пункт)",
             lower,
         ):
             return True
-        if re.search(r"^(?:що\s+в\s+ньому|а\s+що\s+в\s+ньому|процитуй\s+його|детальніше)\??$", lower):
+        if re.search(
+            r"^(?:що\s+в\s+ньому|а\s+що\s+в\s+ньому|процитуй\s+його|приведи\s+його|наведи\s+його|повністю|детальніше)\??$",
+            lower,
+        ):
             return True
         return False
 
@@ -772,9 +775,17 @@ class FireCodeCheckerAgent:
         """
         Якщо поточне запитання є коротким уточненням («А для категорії А?», «Що в цьому пункті?», «А якщо висота 30 м?»),
         додає до пошукового запиту попереднє запитання користувача з історії діалогу, щоб RAG не втрачав тему.
+        Якщо в самому запитанні вже явно вказано номер пункту (наприклад «Приведи повністю пункт 6.5.4 ДСТУ») —
+        не приклеює попереднє питання про іншу тему.
         """
         cleaned = message_text.strip()
         lower = cleaned.lower()
+        has_explicit_clause = bool(
+            re.search(r"(?:пункт|п\.)\s*[а-яіїєґa-z]?\d+(?:\.\d+){1,4}", lower)
+        )
+        if has_explicit_clause:
+            return cleaned
+
         is_short_followup = (
             self.is_clause_expansion_request(cleaned)
             or (
@@ -829,9 +840,9 @@ class FireCodeCheckerAgent:
         )
         if detailed_mode:
             mode_instruction = (
-                "Користувач просить детально розкрити зміст нормативного пункту.\n"
-                "Надайте РОЗГОРНУТУ, вичерпну відповідь (4–6 речень), детально перерахувавши всі вимоги, числові показники, "
-                "підпункти, умови застосування та винятки, зазначені в цьому пункті ДБН/ДСТУ."
+                "Користувач просить надати повний текст або детально розкрити зміст нормативного пункту.\n"
+                "СУВОРО ЗАБОРОНЕНО відповідати «Не можу надати повний текст...» — повний текст пункту вже надано вам у фрагментах RAG!\n"
+                "Надайте РОЗГОРНУТИЙ, повний виклад усіх вимог, числових показників, підпунктів, умов та приміток цього пункту ДБН/ДСТУ."
             )
         else:
             mode_instruction = (
@@ -916,7 +927,9 @@ class FireCodeCheckerAgent:
                     selected_indices.append(idx0)
             raw_llm_text = re.sub(r"\n*`?SELECTED_IDS\s*:[^\n]+`?", "", raw_llm_text, flags=re.IGNORECASE).strip()
 
-        # Очищуємо випадкові внутрішні індекси кандидатів типу "[10]", "ID=10" або ":2021 10."
+        # Очищуємо випадкові внутрішні індекси кандидатів типу "[10]", "ID=10", ":2021 10." та дубльований заголовок шаблону
+        raw_llm_text = re.sub(r"📘\s*\*{0,2}НОРМАТИВНА\s+ДОВІДКА[^\n]*\n*", "", raw_llm_text, flags=re.IGNORECASE).strip()
+        raw_llm_text = re.sub(r"^✅\s*\*{0,2}Висновок:?\*{0,2}\s*", "", raw_llm_text, flags=re.IGNORECASE).strip()
         raw_llm_text = re.sub(r"\s*\[(?:ID=)?\d{1,2}\]", "", raw_llm_text)
         raw_llm_text = re.sub(r"\s*\(ID=\d{1,2}\)", "", raw_llm_text)
         raw_llm_text = re.sub(r"(:\d{4})\s+\d{1,2}(?=[.,;\s]|$)", r"\1", raw_llm_text)
@@ -937,7 +950,7 @@ class FireCodeCheckerAgent:
         """
         Формує шаблонну відповідь NormativeConsultationOutput:
         - за замовчуванням: стислий висновок + номер пункту і документ без цитування всього тексту пункту;
-        - якщо користувач запитав «що в цьому пункті?»: розгорнута відповідь із повним змістом пункту.
+        - якщо користувач запитав «що в цьому пункті?» або «приведи повністю пункт X.Y»: розгорнута відповідь із повним змістом пункту.
         """
         detailed_mode = self.is_clause_expansion_request(question)
         chat_hist = get_chat_history(chat_id, limit=6, db_path=self.db_path)
@@ -955,25 +968,61 @@ class FireCodeCheckerAgent:
         if not chosen_hits:
             chosen_hits = rag_hits[:2]
 
-        for hit in chosen_hits:
+        # Якщо довгий пункт розбитий на кілька послідовних частин (наприклад 6.5.4 та 6.5.4 (ч.2)) — об'єднуємо їх у правильному порядку
+        merged_hits: List[Dict[str, str]] = []
+        seen_clause_keys = set()
+        source_pool = chosen_hits if chosen_hits else rag_hits[:2]
+        for hit in source_pool:
             clause, doc_code = parse_clause_and_doc(hit["dbn_code"])
+            key = (clause, doc_code)
+            if key in seen_clause_keys:
+                continue
+            matching_parts = []
+            for h_part in rag_hits:
+                c_part, d_part = parse_clause_and_doc(h_part["dbn_code"])
+                if (c_part, d_part) == key:
+                    m_part_no = re.search(r"\(ч\.(\d+)\)", h_part["dbn_code"])
+                    part_order = int(m_part_no.group(1)) if m_part_no else 1
+                    matching_parts.append((part_order, h_part["rule_text"]))
+            matching_parts.sort(key=lambda x: x[0])
+            unique_texts = []
+            for _, txt in matching_parts:
+                if txt not in unique_texts:
+                    unique_texts.append(txt)
+            full_rule_text = " ".join(unique_texts) if detailed_mode else hit["rule_text"]
+            seen_clause_keys.add(key)
+            merged_hits.append(
+                {
+                    "clause": clause,
+                    "doc_code": doc_code,
+                    "rule_text": full_rule_text,
+                    "source_url": hit["source_url"],
+                }
+            )
+            if detailed_mode and len(merged_hits) >= 1:
+                break
+
+        for mh in merged_hits[:2]:
             citations.append(
                 NormativeCitationItem(
-                    clause=clause,
-                    doc_code=doc_code,
-                    rule_text=hit["rule_text"],
-                    source_url=hit["source_url"],
+                    clause=mh["clause"],
+                    doc_code=mh["doc_code"],
+                    rule_text=mh["rule_text"],
+                    source_url=mh["source_url"],
                 )
             )
 
-        if llm_summary:
+        if detailed_mode and citations:
+            top = citations[0]
+            short_answer = (
+                f"Повний зміст **Пункту {top.clause} {top.doc_code}**:\n"
+                f"«{top.rule_text}»"
+            )
+        elif llm_summary:
             short_answer = llm_summary
         elif citations:
             top = citations[0]
-            if detailed_mode:
-                short_answer = f"Розгорнутий зміст **Пункту {top.clause} {top.doc_code}**: {top.rule_text}"
-            else:
-                short_answer = f"Відповідно до **Пункту {top.clause} {top.doc_code}**: {top.rule_text}"
+            short_answer = f"Відповідно до **Пункту {top.clause} {top.doc_code}**: {top.rule_text}"
         else:
             short_answer = "За вашим запитом у базі ДБН/ДСТУ точних норм не знайдено. Уточніть, будь ласка, параметр або назву документа."
 

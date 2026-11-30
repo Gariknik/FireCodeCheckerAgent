@@ -150,18 +150,10 @@ class NormativeConsultationOutput(BaseModel):
             else:
                 clause_label = f"Пункт {c.clause} {c.doc_code}"
 
-            if self.show_full_clause_text:
-                safe_rule = _escape_md_body(c.rule_text)
-                citations_lines.append(
-                    f"{idx}. **{clause_label}**:\n"
-                    f"   «{safe_rule}»\n"
-                    f"   🔗 [{clause_label}]({c.source_url})"
-                )
-            else:
-                citations_lines.append(
-                    f"{idx}. **{clause_label}** — 🔗 [Відкрити документ]({c.source_url})"
-                )
-        citations_block = "\n\n".join(citations_lines) if self.show_full_clause_text else "\n".join(citations_lines)
+            citations_lines.append(
+                f"{idx}. **{clause_label}** — 🔗 [Відкрити документ]({c.source_url})"
+            )
+        citations_block = "\n".join(citations_lines)
 
         return (
             f"📘 **НОРМАТИВНА ДОВІДКА ЗА ДБН / ДСТУ**\n\n"

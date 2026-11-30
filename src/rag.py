@@ -932,6 +932,15 @@ class DBNHybridRAG:
         # Перевіряємо, чи в запиті прямо згадано конкретний документ (наприклад "2.5-56", "1.1-7", "2.2-9", "2.2-15", "2.2-12", "54-14", "54-4")
         doc_tags = ["1.1-7", "1.1.7", "2.5-56", "2.2-9", "2.2_9", "2.2-15", "2.2_15", "2.2-12", "2.2_12", "54-14", "54-4"]
         mentioned_tags = [t.replace("_", "-") for t in doc_tags if t in q_lower]
+        if "дсту" in raw_lower and not any(t in mentioned_tags for t in ("54-14", "54-4")):
+            mentioned_tags.extend(["54-14", "54-4"])
+
+        # Перевіряємо, чи в запиті прямо вказано номер пункту (наприклад "6.5.4", "11.3.1.4", "7.2.5", "Г.3.6")
+        clause_candidates = [
+            m.group(1).lower()
+            for m in re.finditer(r"(?<![.\d\-])([а-яіїєґa-z]?\d+(?:\.\d+){1,4})(?![.\d\-])", raw_lower)
+            if m.group(1) not in {"1.1", "2.5", "2.2", "1.1.7"}
+        ]
 
         for ch in self.chunks:
             if "макс відстань" in q_lower and "7.2.8" in ch["dbn_code"]:
@@ -939,14 +948,19 @@ class DBNHybridRAG:
 
             cos_sim = _cosine_similarity(q_vec, ch["tfidf_vector"])
             kw_matches = sum(1 for kw in ch["keywords"] if kw in q_lower)
-            code_boost = 0.6 if ch["dbn_code"].lower() in q_lower else 0.0
+            ch_code_lower = ch["dbn_code"].lower()
+            code_boost = 0.6 if ch_code_lower in q_lower else 0.0
+            for cl_num in clause_candidates:
+                if re.search(rf"(?:п\.|пункт|таблиця|\s){re.escape(cl_num)}(?!\.\d|\d)", ch_code_lower):
+                    code_boost = max(code_boost, 2.2)
+
             is_cur = bool(ch.get("is_curated"))
             kw_weight = 0.32 if is_cur else 0.07
             curated_boost = 0.65 if (is_cur and kw_matches > 0) else 0.0
 
             doc_match_boost = 0.0
             if mentioned_tags:
-                ch_code_norm = ch["dbn_code"].lower().replace("_", "-")
+                ch_code_norm = ch_code_lower.replace("_", "-")
                 if any(mt in ch_code_norm for mt in mentioned_tags):
                     doc_match_boost = 0.45
 
