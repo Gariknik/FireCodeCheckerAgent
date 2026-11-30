@@ -977,18 +977,29 @@ class FireCodeCheckerAgent:
             key = (clause, doc_code)
             if key in seen_clause_keys:
                 continue
+            has_verbatim_parts = any("(стор." in h["dbn_code"] for h in rag_hits if parse_clause_and_doc(h["dbn_code"]) == key)
             matching_parts = []
             for h_part in rag_hits:
                 c_part, d_part = parse_clause_and_doc(h_part["dbn_code"])
                 if (c_part, d_part) == key:
+                    if detailed_mode and has_verbatim_parts and "(стор." not in h_part["dbn_code"]:
+                        continue
                     m_part_no = re.search(r"\(ч\.(\d+)\)", h_part["dbn_code"])
                     part_order = int(m_part_no.group(1)) if m_part_no else 1
                     matching_parts.append((part_order, h_part["rule_text"]))
             matching_parts.sort(key=lambda x: x[0])
             unique_texts = []
+            clause_title_prefix: Optional[str] = None
             for _, txt in matching_parts:
-                if txt not in unique_texts:
-                    unique_texts.append(txt)
+                clean_part = txt.strip()
+                if clause_title_prefix is None:
+                    m_title = re.match(r"^([А-ЯІЇЄҐA-Z][^:.]{2,80}:)\s*", clean_part)
+                    if m_title:
+                        clause_title_prefix = m_title.group(1)
+                elif clause_title_prefix and clean_part.startswith(clause_title_prefix):
+                    clean_part = clean_part[len(clause_title_prefix):].strip()
+                if clean_part and clean_part not in unique_texts:
+                    unique_texts.append(clean_part)
             full_rule_text = " ".join(unique_texts) if detailed_mode else hit["rule_text"]
             seen_clause_keys.add(key)
             merged_hits.append(

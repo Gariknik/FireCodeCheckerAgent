@@ -54,23 +54,51 @@ FIELD_LABELS_UA = {
 async def safe_reply_text(update: Update, text: str) -> None:
     """
     Безпечна відправка повідомлення в Telegram:
-    конвертує **текст** у *текст* для Telegram Markdown v1 та має автоматичний fallback на чистий текст.
+    - автоматично розбиває довгі повідомлення (> 3800 символів) на частини за межами речень/рядків,
+      щоб уникнути помилки Telegram 'Message is too long' (ліміт 4096 символів);
+    - конвертує **текст** у *текст* для Telegram Markdown v1 та має автоматичний fallback на чистий текст.
     """
     if not update.message:
         return
-    try:
-        tg_md_text = re.sub(r"\*\*([^*]+)\*\*", r"*\1*", text)
-        await update.message.reply_text(
-            tg_md_text,
-            parse_mode="Markdown",
-            disable_web_page_preview=True,
-        )
-    except BadRequest:
-        clean_plain = text.replace(r"\_", "_").replace("**", "")
-        await update.message.reply_text(
-            clean_plain,
-            disable_web_page_preview=True,
-        )
+
+    max_chunk_len = 3800
+    if len(text) <= max_chunk_len:
+        parts = [text]
+    else:
+        parts = []
+        remaining = text
+        while remaining:
+            if len(remaining) <= max_chunk_len:
+                parts.append(remaining)
+                break
+            split_pos = remaining.rfind("\n", 0, max_chunk_len)
+            if split_pos < max_chunk_len // 2:
+                split_pos = remaining.rfind(". ", 0, max_chunk_len)
+                if split_pos != -1:
+                    split_pos += 1
+            if split_pos < max_chunk_len // 2:
+                split_pos = remaining.rfind(" ", 0, max_chunk_len)
+            if split_pos <= 0:
+                split_pos = max_chunk_len
+            parts.append(remaining[:split_pos].strip())
+            remaining = remaining[split_pos:].strip()
+
+    for part in parts:
+        if not part:
+            continue
+        try:
+            tg_md_text = re.sub(r"\*\*([^*]+)\*\*", r"*\1*", part)
+            await update.message.reply_text(
+                tg_md_text,
+                parse_mode="Markdown",
+                disable_web_page_preview=True,
+            )
+        except BadRequest:
+            clean_plain = part.replace(r"\_", "_").replace("**", "")
+            await update.message.reply_text(
+                clean_plain,
+                disable_web_page_preview=True,
+            )
 
 
 async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
